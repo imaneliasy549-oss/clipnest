@@ -66,17 +66,12 @@ pub fn score(haystack: &str, needle: &str) -> Option<i32> {
     let mut gaps = 0usize;
     let mut touches = false;
     for wanted in &needle_chars {
-        match hay_chars[position..].iter().position(|ch| ch == wanted) {
-            Some(offset) => {
-                gaps += offset;
-                position += offset + 1;
-                // Two matched characters next to each other: almost every real
-                // hit has at least one such pair, and almost every false one has
-                // none.
-                touches |= offset == 0 && position > 1;
-            }
-            None => return None,
-        }
+        let offset = hay_chars[position..].iter().position(|ch| ch == wanted)?;
+        gaps += offset;
+        position += offset + 1;
+        // Two matched characters next to each other: almost every real hit has
+        // at least one such pair, and almost every false one has none.
+        touches |= offset == 0 && position > 1;
     }
     if !touches {
         return None;

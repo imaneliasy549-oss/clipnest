@@ -148,6 +148,35 @@ sudo dpkg -r clipnest
 rm -rf ~/.local/share/clipnest
 ```
 
+## CI is red on a commit that was green locally
+
+Usually the toolchain, not the code. The workflow installs the **latest stable**
+Rust; a distribution's `rustc` is normally older, and a release in between can add
+a lint that the local one has never heard of. That is how a green local `make check`
+turned CI red: `clippy::question_mark` learned to see a `match` whose `Some` arm has
+several statements, which is a shape `src/search.rs` had.
+
+```bash
+make check-stable           # the same clippy and rustfmt CI runs, if a newer toolchain is installed
+rustc --version             # and compare it with what CI used in the failing run
+```
+
+With `rustup` the answer is `rustup toolchain install stable`, and `make check-stable`
+finds it on its own. Without `rustup`, unpack a toolchain and point at it:
+
+```bash
+make check-stable STABLE_BIN=/path/to/rust-1.98.0/bin
+```
+
+When the two disagree, the newer toolchain decides: a check that only passes on the
+older one is not a check. If you run the newer toolchain for just one file, keep its
+build artifacts out of the way of your normal ones so the next `cargo build` is not a
+full rebuild:
+
+```bash
+CARGO_TARGET_DIR=target/stable-check make check-stable STABLE_BIN=/path/to/rust-1.98.0/bin
+```
+
 ## Notes
 
 - While the daemon is running, **the clipboard is owned by it**; restarting the daemon clears the clipboard contents (the clipboard, not the history).

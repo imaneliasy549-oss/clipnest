@@ -49,7 +49,7 @@ define ubuntu_release
   esac
 endef
 
-.PHONY: build check check-rust check-format fmt test-extension bootstrap install \
+.PHONY: build check check-rust check-format check-stable fmt test-extension bootstrap install \
         uninstall enable \
         disable restart clean deb deb-verify smoke \
         install-portal-guard uninstall-portal-guard \
@@ -88,6 +88,35 @@ check-format:
 	  exit 1; \
 	else \
 	  echo "rustfmt: skipped, not in $(RUSTFMT_PATH) (install the rustfmt component)"; \
+	fi
+
+# CI installs the latest stable Rust, and a toolchain only a few months newer can
+# bring a lint the local one has never heard of - that is how a commit that was
+# green here turns CI red (`clippy::question_mark` learned to see a `match` with
+# several statements in its `Some` arm, and `search.rs` had exactly that shape).
+# This runs the same two checks the workflow does, with the newest stable, so the
+# answer is known before the push instead of after it.
+#
+# A `rustup`-managed stable is used when there is one; a toolchain unpacked by
+# hand works just as well by pointing STABLE_BIN at its bin directory. Neither is
+# required, so a machine without them gets the reminder rather than a failure.
+STABLE_BIN ?=
+check-stable:
+	@if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^stable'; then \
+	  echo "check-stable: rustup run stable ($$(rustup run stable rustc --version))"; \
+	  rustup run stable cargo clippy --all-targets -- -D warnings && \
+	  rustup run stable cargo fmt --all -- --check; \
+	elif [ -n "$(STABLE_BIN)" ] && [ -x "$(STABLE_BIN)/cargo" ]; then \
+	  echo "check-stable: $(STABLE_BIN) ($$("$(STABLE_BIN)/rustc" --version))"; \
+	  PATH="$(STABLE_BIN):$$PATH" cargo clippy --all-targets -- -D warnings && \
+	  PATH="$(STABLE_BIN):$$PATH" cargo fmt --all -- --check; \
+	else \
+	  echo "check-stable: no newer toolchain on this machine to compare against"; \
+	  echo "        CI installs the latest stable, so a release's new lints can make"; \
+	  echo "        CI red on a commit that was green here."; \
+	  echo "        fix: rustup toolchain install stable"; \
+	  echo "        or:  make check-stable STABLE_BIN=/path/to/toolchain/bin"; \
+	  echo "        (a reminder, not a failure: $(shell rustc --version 2>/dev/null) is what runs)"; \
 	fi
 
 # The extension's decisions (image fingerprinting, limits, timeouts) are plain
