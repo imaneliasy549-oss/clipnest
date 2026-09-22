@@ -1,16 +1,18 @@
 //! User settings, read from `~/.config/clipnest/config.ini`.
 //!
-//! The file is deliberately a flat list of `key = value` lines: every value is a
-//! number, `#` and `;` start comments, and a line that cannot be understood is
-//! reported rather than ignored. Keeping the parser this small is what makes it
-//! possible to test completely - and it has to be tested, because a typo here
-//! silently changes how much history ClipNest keeps.
+//! The file is deliberately a flat list of `key = value` lines: a value is a
+//! number or a word (a shortcut, a tab, `on`/`off`, a list of application names),
+//! `#` and `;` start comments, and a line that cannot be understood is reported
+//! rather than ignored. Keeping the parser this small is what makes it possible
+//! to test completely - and it has to be tested, because a typo here silently
+//! changes how much history ClipNest keeps.
 
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::i18n::Lang;
+use crate::kind::Tab;
 use crate::paste::Accelerator;
 
 /// How many unpinned entries we keep around.
@@ -56,7 +58,14 @@ const NUMBER_KEYS: [&str; 7] = [
 /// The settings whose value is text. Kept apart from the numbers so a value can
 /// be checked against what it actually means, instead of parsed as an integer
 /// and quietly rejected.
-const TEXT_KEYS: [&str; 2] = ["paste_key", "language"];
+const TEXT_KEYS: [&str; 6] = [
+    "paste_key",
+    "language",
+    "default_tab",
+    "passwords_tab",
+    "mask_secrets",
+    "skip_apps",
+];
 
 /// Every setting the file may hold. Used for the message a typo gets.
 fn known_keys() -> Vec<&'static str> {
@@ -82,6 +91,16 @@ pub struct Config {
     pub paste_key: Option<Accelerator>,
     /// The language to write the interface in; `None` follows the locale.
     pub language: Option<Lang>,
+    /// The tab the panel opens on.
+    pub default_tab: Tab,
+    /// Whether the Passwords tab is offered at all. Off is a privacy choice: the
+    /// entries stay in the history, but nothing gathers them in one place.
+    pub passwords_tab: bool,
+    /// Whether a credential is drawn masked until it is selected.
+    pub mask_secrets: bool,
+    /// Applications whose copies are never recorded, lowercased. A password
+    /// manager is the reason this exists; the list is the user's to write.
+    pub skip_apps: Vec<String>,
 }
 
 impl Default for Config {
@@ -101,6 +120,10 @@ impl Default for Config {
             // `auto`: the locale decides, which is right for everyone who has
             // already set one, and is overridable for everyone who has not.
             language: None,
+            default_tab: Tab::All,
+            passwords_tab: true,
+            mask_secrets: true,
+            skip_apps: Vec::new(),
         }
     }
 }
@@ -231,6 +254,48 @@ impl Config {
                 continue;
             }
 
+            if key == "default_tab" {
+                config.default_tab = match Tab::parse(value) {
+                    Some(tab) => tab,
+                    None => {
+                        notes.push(format!(
+                            "line {line_number}: '{value}' is not a tab this build knows ({}), \
+                             default_tab keeps its default",
+                            Tab::ALL
+                                .iter()
+                                .map(|tab| tab.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        continue;
+                    }
+                };
+                continue;
+            }
+
+            if matches!(key.as_str(), "passwords_tab" | "mask_secrets") {
+                let slot = if key == "passwords_tab" {
+                    &mut config.passwords_tab
+                } else {
+                    &mut config.mask_secrets
+                };
+                match toggle(value) {
+                    Some(wanted) => *slot = wanted,
+                    None => notes.push(format!(
+                        "line {line_number}: '{value}' is not on or off, {key} keeps its default"
+                    )),
+                }
+                continue;
+            }
+
+            if key == "skip_apps" {
+                // A list rather than one value. Separators are the ones people
+                // actually type: commas, semicolons and whitespace all work, and
+                // an empty value means "skip nothing".
+                config.skip_apps = app_list(value);
+                continue;
+            }
+
             let Ok(number) = value.parse::<i64>() else {
                 notes.push(format!(
                     "line {line_number}: '{value}' is not a number, {key} keeps its default"
@@ -306,7 +371,33 @@ impl Config {
                     .map(|language| language.code().to_string())
                     .unwrap_or_else(|| "auto".to_string()),
             ),
+            ("default_tab", self.default_tab.as_str().to_string()),
+            ("passwords_tab", on_off(self.passwords_tab)),
+            ("mask_secrets", on_off(self.mask_secrets)),
+            (
+                "skip_apps",
+                self.skip_apps
+                    .iter()
+                    .map(|app| app.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
         ]
+    }
+
+    /// Whether an application's copies are ignored.
+    ///
+    /// Matched against the name the compositor reports, case-insensitively, as a
+    /// substring on either side: `keepass` answers for `org.keepassxc.KeePassXC`,
+    /// which is what that field actually looks like on GNOME.
+    pub fn skips_app(&self, app: &str) -> bool {
+        if self.skip_apps.is_empty() || app.trim().is_empty() {
+            return false;
+        }
+        let app = app.trim().to_ascii_lowercase();
+        self.skip_apps
+            .iter()
+            .any(|skip| app.contains(skip.as_str()) || skip.contains(&app))
     }
 
     /// Writes these settings to `path`, keeping everything else in the file.
@@ -471,6 +562,17 @@ paste_key = {paste}
 # The language of the panel, the settings window and the CLI: auto, en or fa.
 # `auto` follows the locale (LANG / LC_ALL), which is right for most people.
 language = auto
+# The tab the panel opens on: all, pinned, text, images, emails, secrets, links.
+default_tab = all
+# Offer the Passwords tab at all. Off still keeps the entries in the history,
+# it only stops gathering every credential into one list.
+passwords_tab = on
+# Draw credentials masked until they are selected.
+mask_secrets = on
+# Applications whose copies are never recorded, separated by commas. A password
+# manager belongs here. Matched against the name GNOME reports for the window,
+# case-insensitively, so `keepass` also covers `org.keepassxc.KeePassXC`.
+skip_apps =
 ",
             max_items = config.max_items,
             image_budget = config.image_budget_bytes / BYTES_PER_MB,
@@ -486,6 +588,40 @@ language = auto
                 .unwrap_or_else(|| DEFAULT_PASTE_KEY.to_string()),
         )
     }
+}
+
+/// `on` / `off` for a setting written in the file, and in `clipnest config`.
+fn on_off(value: bool) -> String {
+    if value { "on" } else { "off" }.to_string()
+}
+
+/// The values a toggle accepts. The spellings a person would write without
+/// looking anything up, and nothing else - a typo has to be a complaint, not a
+/// silent `false`.
+fn toggle(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "enable" | "enabled" => Some(true),
+        "off" | "false" | "no" | "0" | "disable" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// The application names in a `skip_apps` value: lowercased, trimmed, without
+/// duplicates or empties, so `KeePassXC, keepassxc` is one entry rather than two.
+///
+/// Public because the settings window takes the same input from a text field: a
+/// second implementation there could silently accept a spelling this one drops.
+pub fn app_list(value: &str) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    for part in value.split([',', ';', '|']) {
+        for word in part.split_whitespace() {
+            let name = word.trim().to_ascii_lowercase();
+            if !name.is_empty() && !apps.contains(&name) {
+                apps.push(name);
+            }
+        }
+    }
+    apps
 }
 
 /// A value outside its sensible range is clamped, and the file is told about it.
@@ -642,6 +778,10 @@ mod tests {
             max_age_days: 4,
             paste_key: None,
             language: None,
+            default_tab: Tab::Secrets,
+            passwords_tab: false,
+            mask_secrets: false,
+            skip_apps: vec!["keepassxc".to_string()],
         };
         let rows = config.rows();
         // Every setting is listed, and the ones the file spells out are all here.
@@ -825,6 +965,10 @@ mod tests {
             max_age_days: 14,
             paste_key: Accelerator::parse("<Super>v").ok(),
             language: Some(crate::i18n::Lang::Fa),
+            default_tab: Tab::Links,
+            passwords_tab: false,
+            mask_secrets: false,
+            skip_apps: vec!["keepassxc".to_string(), "1password".to_string()],
         };
         config.save_preserving(&path).unwrap();
         let loaded = Config::load_from(&path);
@@ -891,5 +1035,119 @@ mod tests {
             }
             .digest()
         );
+        // Every setting that changes what the panel shows is part of the
+        // fingerprint, so a tab or a skip list edited by hand is noticed too.
+        for changed in [
+            Config {
+                default_tab: Tab::Images,
+                ..base.clone()
+            },
+            Config {
+                passwords_tab: false,
+                ..base.clone()
+            },
+            Config {
+                mask_secrets: false,
+                ..base.clone()
+            },
+            Config {
+                skip_apps: vec!["keepassxc".to_string()],
+                ..base.clone()
+            },
+        ] {
+            assert_ne!(base.digest(), changed.digest());
+        }
+    }
+
+    #[test]
+    fn the_panel_settings_are_read_from_the_file() {
+        let (config, notes) = Config::parse(
+            "default_tab = secrets\n\
+             passwords_tab = off\n\
+             mask_secrets = no\n\
+             skip_apps = KeePassXC, bitwarden; 1password\n",
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(config.default_tab, Tab::Secrets);
+        assert!(!config.passwords_tab);
+        assert!(!config.mask_secrets);
+        assert_eq!(
+            config.skip_apps,
+            vec!["keepassxc", "bitwarden", "1password"]
+        );
+    }
+
+    #[test]
+    fn the_tab_setting_accepts_the_names_it_prints() {
+        for tab in Tab::ALL {
+            let (config, notes) = Config::parse(&format!("default_tab = {}\n", tab.as_str()));
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(config.default_tab, tab);
+        }
+        // The aliases the CLI accepts too, so the two cannot disagree.
+        let (config, _) = Config::parse("default_tab = urls\n");
+        assert_eq!(config.default_tab, Tab::Links);
+        // A typo is reported and the default is kept, rather than silently
+        // opening the panel on the wrong tab.
+        let (config, notes) = Config::parse("default_tab = nonsense\n");
+        assert_eq!(config.default_tab, Tab::All);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("default_tab"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_toggle_has_to_say_something_it_means() {
+        for (written, expected) in [
+            ("on", true),
+            ("yes", true),
+            ("true", true),
+            ("1", true),
+            ("off", false),
+            ("no", false),
+            ("false", false),
+            ("0", false),
+            ("OFF", false),
+            ("  Yes  ", true),
+        ] {
+            let (config, notes) = Config::parse(&format!("mask_secrets = {written}\n"));
+            assert!(notes.is_empty(), "{written}: {notes:?}");
+            assert_eq!(config.mask_secrets, expected, "{written}");
+        }
+        // Not a word we know: the default stands and the file is told.
+        let (config, notes) = Config::parse("mask_secrets = maybe\n");
+        assert!(config.mask_secrets);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("not on or off"), "{notes:?}");
+    }
+
+    #[test]
+    fn the_skip_list_is_normalized_and_matched_loosely() {
+        let (config, notes) = Config::parse("skip_apps =  KeePassXC ,keepassxc,  BItwarden \n");
+        assert!(notes.is_empty(), "{notes:?}");
+        // Case-folded and de-duplicated, so the same app written twice is one.
+        assert_eq!(config.skip_apps, vec!["keepassxc", "bitwarden"]);
+        // A short name in the list answers for the long name GNOME reports.
+        assert!(config.skips_app("org.keepassxc.KeePassXC"));
+        assert!(config.skips_app("Bitwarden"));
+        assert!(!config.skips_app("org.gnome.TextEditor"));
+        assert!(!config.skips_app(""));
+
+        // An empty list skips nothing, and an empty value is an empty list.
+        let (config, _) = Config::parse("skip_apps =\n");
+        assert!(config.skip_apps.is_empty());
+        assert!(!config.skips_app("keepassxc"));
+        let defaults = Config::default();
+        assert!(!defaults.skips_app("anything"));
+    }
+
+    #[test]
+    fn the_skip_list_cannot_smuggle_in_a_partial_name() {
+        // The other direction of the same rule: a full name in the list answers
+        // for a short one from the compositor, which is the usual way round.
+        let (config, _) = Config::parse("skip_apps = org.keepassxc.KeePassXC\n");
+        assert!(config.skips_app("keepassxc"));
+        // And it is still a substring rule, not a wildcard: an unrelated name
+        // that merely shares a prefix is left alone.
+        assert!(!config.skips_app("org.keepassxc.SomethingElse"));
     }
 }

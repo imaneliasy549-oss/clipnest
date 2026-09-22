@@ -8,9 +8,13 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 // import, so they can be tested outside the shell. What is left here is the part
 // that genuinely needs gnome-shell: the clipboard object, the timer and D-Bus.
 import {
+    applicationOf,
     applyConfig,
     imageKey,
+    isUnknownMethodError,
     pickImageMimetype,
+    pushMethod,
+    pushSignature,
     readStalled,
     refusalOf,
     textKey,
@@ -79,6 +83,10 @@ export default class ClipNestExtension extends Extension {
         this._refusedKey = null;
         this._refusedReason = null;
         this._enabled = true;
+        // Whether the daemon knows the calls that carry an application name.
+        // Cleared for good if it answers "unknown method", so the fallback costs
+        // one round trip once rather than on every copy.
+        this._appAware = true;
         // The fallbacks are the daemon's own defaults; the real numbers arrive
         // through `_loadConfig`. They live in one object now so the pure
         // `applyConfig` can update them as a whole.
@@ -123,6 +131,9 @@ export default class ClipNestExtension extends Extension {
         this._refusedKey = null;
         this._refusedReason = null;
         this._settings.loaded = false;
+        // Left as it is: whether the daemon speaks the newer calls says nothing
+        // about this extension's own state, and a daemon upgrade should be
+        // picked up without logging out.
     }
 
     /**
@@ -240,7 +251,7 @@ export default class ClipNestExtension extends Extension {
                 if (key === this._lastKey)
                     return;
                 this._lastKey = key;
-                this._send('PushText', new GLib.Variant('(s)', [text]), key);
+                this._send('text', { text }, key);
             });
         } catch (e) {
             this._endRead();
@@ -264,7 +275,7 @@ export default class ClipNestExtension extends Extension {
                     if (key === this._lastKey)
                         return;
                     this._lastKey = key;
-                    this._send('PushImage', new GLib.Variant('(say)', [mimetype, data]), key);
+                    this._send('image', { mimetype, data }, key);
                 });
         } catch (e) {
             this._endRead();
@@ -289,6 +300,27 @@ export default class ClipNestExtension extends Extension {
     }
 
     /**
+     * The window class of whatever has the keyboard, which is the application
+     * the copy almost certainly came from.
+     *
+     * It is a best guess and it says so: a copy from a menu that had just taken
+     * focus, or from a window on another workspace, reports the wrong name - and
+     * an empty answer simply means "no name", which records the copy the way the
+     * daemon did before this existed. Nothing here blocks on the answer.
+     */
+    _focusedApp() {
+        try {
+            const win = global.display.focus_window;
+            if (!win)
+                return '';
+            return applicationOf(win.get_wm_class() ?? '');
+        } catch (e) {
+            // A shell without a focus window (the overview, a lock screen).
+            return '';
+        }
+    }
+
+    /**
      * Sends one payload, and reads what the daemon says about it.
      *
      * A push answers `(accepted, reason)`. A refusal must **not** clear
@@ -296,13 +328,26 @@ export default class ClipNestExtension extends Extension {
      * read and sent again on the next poll, which for an oversized screenshot
      * would mean transferring megabytes every 400 ms forever. The refusal is
      * reported once instead, and stays reported until the clipboard changes.
+     *
+     * The application name is sent when the daemon knows how to receive it; a
+     * daemon that does not is asked the older way on the spot, so the two
+     * versions can be installed in either order.
      */
-    _send(method, params, key) {
+    _send(kind, values, key, application = null) {
         if (!this._enabled || !this._bus)
             return;
+        const app = application === null ? this._focusedApp() : application;
+        const withApp = this._appAware && app.length > 0;
+        const method = pushMethod(kind, withApp);
+        const signature = pushSignature(kind, withApp);
+        const args = kind === 'image' ? [values.mimetype, values.data] : [values.text];
+        if (withApp)
+            args.push(app);
+
         try {
             this._bus.call(
-                BUS_NAME, OBJECT_PATH, INTERFACE, method, params, null,
+                BUS_NAME, OBJECT_PATH, INTERFACE, method,
+                new GLib.Variant(signature, args), null,
                 Gio.DBusCallFlags.NONE, 2000, null,
                 (connection, result) => {
                     if (!this._enabled)
@@ -311,6 +356,14 @@ export default class ClipNestExtension extends Extension {
                     try {
                         reply = connection.call_finish(result);
                     } catch (e) {
+                        // A daemon from an older build has no such method: it is
+                        // not a failure, and the copy is worth sending again the
+                        // way that daemon understands.
+                        if (withApp && isUnknownMethodError(e.message)) {
+                            this._appAware = false;
+                            this._send(kind, values, key, '');
+                            return;
+                        }
                         // The daemon may simply not be up yet: forget the
                         // fingerprint so the next poll sends this payload again.
                         this._lastKey = null;

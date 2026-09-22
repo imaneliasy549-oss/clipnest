@@ -73,10 +73,39 @@ The portal grant is keyboard-only (`types=keyboard`): no screen capture, no mous
 | `image-undecodable` | GTK could not decode it, so the panel would have nothing to draw |
 | `capture-off` | that kind of capture is switched off (`max_*_mb = 0`) |
 | `empty` | a cancelled copy |
+| `skipped-app` | the copy came from an application in `skip_apps` - not a failure, the point of the list |
+
+`PushTextFrom` / `PushImageFrom` are the same two calls with the window class of the focused window appended, which is what the skip list is matched against (`Config::skips_app`, case-insensitive substring either way, so `keepass` answers for `org.keepassxc.KeePassXC`). They are separate methods rather than an extra argument precisely so that neither side has to be updated first: an old daemon has no such method, the extension recognizes that one error (`isUnknownMethodError`, which deliberately does *not* match `ServiceUnknown` - the daemon simply not being up yet) and sends the older call; an old extension never asks for the new name at all. The name is a hint: it comes from `global.display.focus_window`, it is empty when the shell cannot tell, and an empty name records the copy exactly as before.
 
 Both sides have to be able to be older than the other. An extension from before 0.9 ignores the extra out-arguments and behaves exactly as it did; a 0.9 extension reading a reply from an older daemon treats "no answer" as "kept", because inventing a refusal would be worse than missing one. The refusal is **not** retried: the fingerprint guard (`_lastKey`) is what stops the same clipboard content from being read and sent again every 400 ms, and clearing it on a refusal would mean transferring an oversized screenshot forever.
 
 Counters live in the daemon (`Refusals`, additive method) and reach the user through `clipnest stats`, `doctor` and the settings window. The journal gets one line per kind.
+
+## What an entry is
+
+Classification is a pure function of the text, in `src/kind.rs`: a credential prefix, a
+private-key header, a Luhn-valid card number, one long opaque token, an address, a link, or
+plain text. Two properties make it usable rather than decorative:
+
+- **it is derived from the same preview everything else uses**, so the icon, the tab badge
+  and the filter cannot disagree with each other - there is one answer, computed the same
+  way in the panel, in `clipnest list --tab`, and in the tally behind the badges;
+- **it errs towards privacy.** Calling a password "text" shows it on a screen in a café;
+  calling something a password only hides it behind one click. So a 24-character mixed-case
+  token gets masked, and a base64 blob may be masked too - the README says so instead of
+  claiming the guess is a guarantee.
+
+The panel is a list of `Slice`s, not a list of entries: a heading, a saved snippet, or a
+history entry at an index. Every operation (arrows, `Alt+1`..`Alt+9`, the context menu)
+resolves through that, so a heading can never be selected into an action and a snippet is
+never mistaken for the entry at the same position. Row positions are read from the row
+itself when a menu is opened, because the list can be rebuilt while the menu is up.
+
+## Storage and migrations
+
+`~/.local/share/clipnest/history.db` is one SQLite file in WAL mode, at schema v3 (`SCHEMA_VERSION`; v3 adds `items.uses` and the `snippets` table). A migration is a set of writes wrapped in a single `BEGIN IMMEDIATE`, and before it starts it puts a copy of the old file next to the database (`history.pre-v3-migration.db`, written with `VACUUM INTO` so the write-ahead log is included - a plain file copy would miss what the daemon had written but not yet checkpointed). Every step is written so that running it twice changes nothing, because the way a migration gets *interrupted* is a crash, and the next run has to be able to finish what the first one started.
+
+Reads and writes open the file differently, and the difference is load-bearing. The daemon and the writing CLI commands go through `open_at`, which migrates. The reading commands prefer `open_read_only_at`, because a read-only handle works while the daemon holds the database and cannot damage it. Such a handle cannot migrate, though - the migration is a set of writes - so a file this build has not upgraded is opened through the *write* path instead (`open_reader_at`). Without that, `clipnest list` on a 0.9.0 history whose daemon had not started since the upgrade opened the file happily and then answered `no such column: uses`, naming a column the user had never heard of. It is the same fallback the CLI already had for a file that does not exist yet, with the schema check standing in for the missing file.
 
 ## Search
 
@@ -85,6 +114,12 @@ Folding happens in Rust, in `src/search.rs`, not in SQL. There is no normalized 
 The scoring has one property worth keeping: a literal match always beats a scattered one. The two live in disjoint bands (`LITERAL_FLOOR` = 500, scattered matches reach at most 400), so no penalty for a long entry can push a real match below a guess. Inside a band the order is: earlier match first, shorter entry first, word boundary before mid-word, and ties broken by `last_used_at`.
 
 Highlighting is computed on the text that is actually drawn, and the ranges are mapped back through the fold (the folded copy has no harakat and no non-joiners in it, so the two index spaces differ). The text is escaped before Pango markup is added: a copied `<b>` stays a copied `<b>`.
+
+## The panel's appearance
+
+The palette is two Rust constants (`LIGHT`, `DARK`), not two stylesheets: each one is spliced into `@define-color` names by `css(dark)`, and the provider is reloaded on `AdwStyleManager::notify::dark`. Writing the colours down means they can be *measured* - `every_part_of_the_panel_is_readable_in_both_themes` computes the WCAG contrast ratio of every foreground/background pair in both themes, and `the_stylesheet_only_uses_colours_that_are_defined` fails on a `@name` that no theme defines (GTK otherwise falls back to `currentColor`, which is a readably wrong colour in one theme and an invisible one in the other, with no warning anywhere).
+
+Opening and closing are a fade of the window plus a slide of the card inside it. A Wayland client cannot place its own toplevel, so animating the window's position is not on offer; animating the card's `margin-top` inside a transparent window is, and it reads the same at 130 ms. The easing curve is a pure function (`frame`) with a test that says the opacity never decreases and the offset never increases - an animation that overshoots is a visible glitch, and it is the kind of glitch that comes back when nobody is measuring.
 
 ## Settings and live reload
 

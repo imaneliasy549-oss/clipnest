@@ -10,7 +10,13 @@ use crate::config::Config;
 use crate::search;
 
 /// Bumped whenever the table layout changes; see `migrate`.
-pub const SCHEMA_VERSION: i64 = 2;
+///
+/// v3 adds `items.uses`, which counts how often an entry was copied: identical
+/// copies have always folded into one row (the `hash` is unique), and the count
+/// is what tells the user that the row in front of them is three copies, not
+/// one. It also adds the `snippets` table, which holds the texts a user wants on
+/// hand rather than texts that happened to pass through the clipboard.
+pub const SCHEMA_VERSION: i64 = 3;
 /// How much text is loaded for a cheap list preview.
 const SNIPPET_CHARS: i64 = 400;
 
@@ -35,11 +41,34 @@ const CREATE_ITEMS: &str = "
         height INTEGER NOT NULL DEFAULT 0,
         hash TEXT NOT NULL UNIQUE,
         pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+        uses INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
         last_used_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_items_order ON items(pinned DESC, last_used_at DESC);
 ";
+
+/// Snippets live beside the history but never in it: they are not copies, they
+/// have no timestamps that mean anything, and trimming the history must not take
+/// somebody's bank details with it.
+const CREATE_SNIPPETS: &str = "
+    CREATE TABLE IF NOT EXISTS snippets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        label TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL,
+        hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+    );
+";
+
+/// Every table this build expects, created if it is not there yet. Called on
+/// both the "already up to date" and the "just migrated" paths, so a database
+/// can be opened by a version that knows one more table than the one that wrote
+/// it without any further ceremony.
+fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(CREATE_ITEMS)?;
+    conn.execute_batch(CREATE_SNIPPETS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -99,6 +128,10 @@ pub struct Item {
     pub width: u32,
     pub height: u32,
     pub pinned: bool,
+    /// How many times this content has been copied. One for the first copy.
+    pub uses: i64,
+    /// Encoded size of an image entry; zero for text.
+    pub bytes: i64,
     pub created_at: i64,
     pub last_used_at: i64,
 }
@@ -106,6 +139,14 @@ pub struct Item {
 impl Item {
     pub fn is_image(&self) -> bool {
         self.kind == Kind::Image
+    }
+
+    /// Which tab this entry belongs to.
+    ///
+    /// Derived from the same short preview the search reads, so the badge on a
+    /// tab and the rows under it can never disagree.
+    pub fn category(&self) -> crate::kind::Category {
+        crate::kind::classify(self.is_image(), &self.snippet)
     }
 
     /// Single-line preview used in the panel and the `list` command.
@@ -186,7 +227,26 @@ impl Store {
 
     /// Read-only handle used by the CLI when the daemon is not running.
     pub fn open_reader() -> rusqlite::Result<Self> {
-        Self::open_read_only_at(&Self::path(), Config::load().config)
+        Self::open_reader_at(&Self::path(), Config::load().config)
+    }
+
+    /// The same handle, for an explicit path and limits - which is what a test
+    /// can hand it.
+    ///
+    /// A history this build has not upgraded is opened through the *write* path
+    /// instead. The migration is a set of writes and a read-only handle cannot
+    /// do one, so such a file used to open happily and then answer `no such
+    /// column: uses` - which is what `clipnest list` printed, naming a column
+    /// the user had never heard of, on a 0.9.0 history whose daemon had not
+    /// started since the upgrade. `open_at` takes the pre-migration copy and
+    /// runs the same `migrate` the daemon runs, and the CLI's own `or_else`
+    /// already falls back this way for a file that is not there yet.
+    fn open_reader_at(path: &Path, config: Config) -> rusqlite::Result<Self> {
+        let store = Self::open_read_only_at(path, config.clone())?;
+        if store.schema_version() < SCHEMA_VERSION {
+            return Self::open_at(path, config);
+        }
+        Ok(store)
     }
 
     /// Opening a write-ahead-log database with `SQLITE_OPEN_READ_ONLY` fails
@@ -272,10 +332,15 @@ impl Store {
         let now = now_ms();
         let hash = hash_of(content);
         let (kind, text, data, mime, width, height) = columns_of(content);
+        // A second copy of something already in the history moves it back to the
+        // top and counts one more use - it does not make a second row, which is
+        // what a history full of the same password would look like otherwise.
         self.conn.execute(
             "INSERT INTO items (kind, text, data, mime, width, height, hash, created_at, last_used_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
-             ON CONFLICT(hash) DO UPDATE SET last_used_at = excluded.last_used_at",
+             ON CONFLICT(hash) DO UPDATE SET
+                 last_used_at = excluded.last_used_at,
+                 uses = uses + 1",
             params![kind, text, data, mime, width, height, hash, now],
         )?;
         // Trimming is the only thing that ever removes rows, so it is also the
@@ -377,7 +442,8 @@ impl Store {
         let needle = escape_like(needle.trim());
         self.query_items(
             "SELECT id, kind, substr(coalesce(text, ''), 1, ?3), length(coalesce(text, '')),
-                    mime, width, height, pinned, created_at, last_used_at
+                    mime, width, height, pinned, created_at, last_used_at, uses,
+                    coalesce(length(data), 0)
              FROM items
              WHERE ?1 = '' OR (kind = 'text' AND text LIKE '%' || ?1 || '%' ESCAPE '\\')
              ORDER BY pinned DESC, last_used_at DESC, id DESC
@@ -410,7 +476,8 @@ impl Store {
 
         let mut candidates = self.query_items(
             "SELECT id, kind, substr(coalesce(text, ''), 1, ?3), length(coalesce(text, '')),
-                    mime, width, height, pinned, created_at, last_used_at
+                    mime, width, height, pinned, created_at, last_used_at, uses,
+                    coalesce(length(data), 0)
              FROM items
              WHERE kind = 'text' AND text LIKE '%' || ?1 || '%' ESCAPE '\\'
              ORDER BY last_used_at DESC, id DESC
@@ -424,7 +491,8 @@ impl Store {
 
         for item in self.query_items(
             "SELECT id, kind, substr(coalesce(text, ''), 1, ?2), length(coalesce(text, '')),
-                    mime, width, height, pinned, created_at, last_used_at
+                    mime, width, height, pinned, created_at, last_used_at, uses,
+                    coalesce(length(data), 0)
              FROM items
              WHERE pinned = 1 OR id IN (
                  SELECT id FROM items WHERE pinned = 0
@@ -499,9 +567,10 @@ impl Store {
     }
 
     /// Mark an entry as just used so it moves back to the top of the history.
+    /// Picking an entry is a use, so the counter goes up here too.
     pub fn touch(&self, id: i64) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE items SET last_used_at = ?1 WHERE id = ?2",
+            "UPDATE items SET last_used_at = ?1, uses = uses + 1 WHERE id = ?2",
             params![now_ms(), id],
         )?;
         Ok(())
@@ -572,6 +641,84 @@ impl Store {
         self.conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0)
+    }
+
+    /// How many entries each tab of the panel would show for `needle`.
+    ///
+    /// Counted over the same window the panel loads, so a badge cannot promise
+    /// more rows than clicking the tab produces. An image is never a match for a
+    /// text search (there is no text to look in), which is why the Images badge
+    /// reads zero while a search is active - the same thing the tab shows.
+    pub fn tally(&self, needle: &str, window: i64) -> rusqlite::Result<crate::kind::Tally> {
+        let mut tally = crate::kind::Tally::default();
+        for item in self.search(needle, window)? {
+            tally.add(item.category(), item.pinned);
+        }
+        Ok(tally)
+    }
+
+    /// Adds a snippet, or replaces the label of the one already holding `text`.
+    ///
+    /// Text is the identity: a snippet is a text you want on hand, and two rows
+    /// for the same text would only be a second thing to keep in step. Answers
+    /// with the row id either way, so a caller can report what it did.
+    pub fn snippet_add(&self, label: &str, text: &str) -> rusqlite::Result<(i64, bool)> {
+        let text = text.trim_end();
+        let hash = snippet_hash(text);
+        let existed = self
+            .conn
+            .query_row(
+                "SELECT id FROM snippets WHERE hash = ?1",
+                params![hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if let Some(id) = existed {
+            self.conn.execute(
+                "UPDATE snippets SET label = ?1 WHERE id = ?2",
+                params![snippet_label(label, text), id],
+            )?;
+            return Ok((id, false));
+        }
+        self.conn.execute(
+            "INSERT INTO snippets (label, text, hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![snippet_label(label, text), text, hash, now_ms()],
+        )?;
+        Ok((self.conn.last_insert_rowid(), true))
+    }
+
+    /// Every snippet, in the order they were added.
+    pub fn snippets(&self) -> rusqlite::Result<Vec<Snippet>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, label, text FROM snippets ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Snippet {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                text: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// The text of one snippet, for pasting it.
+    pub fn snippet_text(&self, id: i64) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT text FROM snippets WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// Removes one snippet, and says whether there was one to remove.
+    pub fn snippet_delete(&self, id: i64) -> rusqlite::Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM snippets WHERE id = ?1", params![id])?
+            > 0)
     }
 
     fn page_count(&self) -> i64 {
@@ -656,6 +803,8 @@ impl Store {
                 pinned: row.get::<_, i64>(7)? != 0,
                 created_at: row.get(8)?,
                 last_used_at: row.get(9)?,
+                uses: row.get::<_, i64>(10)?.max(1),
+                bytes: row.get(11)?,
             })
         })?;
         rows.collect()
@@ -709,6 +858,52 @@ impl Store {
     }
 }
 
+/// One saved text: a signature, an address, an account number.
+#[derive(Clone, Debug)]
+pub struct Snippet {
+    pub id: i64,
+    pub label: String,
+    pub text: String,
+}
+
+impl Snippet {
+    /// Single-line preview, the same shape as an `Item`'s.
+    pub fn preview(&self) -> String {
+        let line = self.text.lines().next().unwrap_or("").trim();
+        if line.is_empty() {
+            "(whitespace)".to_string()
+        } else {
+            line.chars().take(120).collect()
+        }
+    }
+}
+
+/// The name shown for a snippet when the user did not give one: the first line,
+/// shortened. A blank label on a row that is otherwise blank is no label at all.
+fn snippet_label(label: &str, text: &str) -> String {
+    let label = label.trim();
+    if !label.is_empty() {
+        return label.chars().take(60).collect();
+    }
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let short: String = line.trim().chars().take(40).collect();
+    if short.is_empty() {
+        "snippet".to_string()
+    } else {
+        short
+    }
+}
+
+fn snippet_hash(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"snippet");
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 /// Brings an existing database up to `SCHEMA_VERSION`.
 ///
 /// v0.2 stored images as raw premultiplied RGBA pixels in `items(pixels)`;
@@ -721,7 +916,7 @@ impl Store {
 fn migrate(conn: &Connection, path: Option<&Path>) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
-        conn.execute_batch(CREATE_ITEMS)?;
+        create_tables(conn)?;
         return Ok(());
     }
 
@@ -782,7 +977,7 @@ fn migration_steps(conn: &Connection) -> rusqlite::Result<()> {
     // version was interrupted before it finished: the text rows are carried over
     // either way instead of being left behind under a name nothing reads.
     if table_exists(conn, "items_legacy")? {
-        conn.execute_batch(CREATE_ITEMS)?;
+        create_tables(conn)?;
         conn.execute_batch(&format!(
             "INSERT OR IGNORE INTO items
                  (kind, text, width, height, hash, pinned, created_at, last_used_at)
@@ -809,11 +1004,20 @@ fn migration_steps(conn: &Connection) -> rusqlite::Result<()> {
         // build cannot interpret it, and dropping it would be throwing away
         // something a future version might understand.
         if usable {
-            conn.execute_batch(CREATE_ITEMS)?;
+            create_tables(conn)?;
+            // The prototype kept a `use_count` of its own. When it is there it
+            // is the honest number of times the text was copied, so it is carried
+            // over rather than reset to one; a count of zero (or a missing
+            // column) means this is a first copy.
+            let uses = if columns.iter().any(|name| name == "use_count") {
+                "CASE WHEN use_count > 0 THEN use_count ELSE 1 END"
+            } else {
+                "1"
+            };
             conn.execute_batch(&format!(
                 "INSERT OR IGNORE INTO items
-                     (kind, text, hash, pinned, created_at, last_used_at)
-                 SELECT 'text', content, content_hash, pinned, {created}, {used}
+                     (kind, text, hash, pinned, uses, created_at, last_used_at)
+                 SELECT 'text', content, content_hash, pinned, {uses}, {created}, {used}
                  FROM clipboard_items WHERE content IS NOT NULL;",
                 created = millis_from_legacy("created_at"),
                 used = millis_from_legacy("last_used_at"),
@@ -822,7 +1026,19 @@ fn migration_steps(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
-    conn.execute_batch(CREATE_ITEMS)?;
+    create_tables(conn)?;
+    // v3: an existing `items` table was created before `uses` existed, so the
+    // column is added to it. `CREATE TABLE IF NOT EXISTS` above does nothing to
+    // a table that is already there, which is exactly why this is separate - and
+    // why it asks first: adding a column that exists is an error, and this runs
+    // again after every interrupted attempt.
+    if table_exists(conn, "items")?
+        && !table_columns(conn, "items")?
+            .iter()
+            .any(|name| name == "uses")
+    {
+        conn.execute_batch("ALTER TABLE items ADD COLUMN uses INTEGER NOT NULL DEFAULT 1;")?;
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -1449,6 +1665,51 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_history_from_an_older_build_migrates_it_instead_of_failing() {
+        // What a 0.9.0 history looks like the moment the new binary is on disk
+        // and its daemon has not started yet: schema v2, with rows in it.
+        let path = temp_path("reader-migrates");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     kind TEXT NOT NULL, text TEXT, data BLOB, mime TEXT,
+                     width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0,
+                     hash TEXT NOT NULL UNIQUE,
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL
+                 );
+                 INSERT INTO items (kind, text, hash, pinned, created_at, last_used_at)
+                 VALUES ('text', 'from the old build', 'h1', 1, 10, 20);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        // The read the CLI makes while the daemon is down. It used to come back
+        // as `no such column: uses`; now it runs the migration first.
+        let store = Store::open_reader_at(&path, Config::default()).unwrap();
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
+        let items = store.list("", 10).unwrap();
+        assert_eq!(
+            items.iter().map(Item::preview).collect::<Vec<_>>(),
+            vec!["from the old build".to_string()]
+        );
+        assert!(items[0].pinned, "the upgrade kept the pin");
+        assert_eq!(items[0].uses, 1, "and started the copy counter");
+        // The copy taken before the migration is there, which is what makes an
+        // automatic upgrade from a read safe to do at all.
+        assert!(migration_backup_path(&path).is_file());
+
+        // A file that is already current keeps taking the read-only path, and a
+        // second read changes nothing.
+        let again = Store::open_reader_at(&path, Config::default()).unwrap();
+        assert_eq!(again.schema_version(), SCHEMA_VERSION);
+        assert_eq!(again.list("", 10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn migrates_the_legacy_tables() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -1710,5 +1971,217 @@ mod tests {
             .map(Item::preview)
             .collect();
         assert_eq!(previews, vec!["kept".to_string()]);
+    }
+
+    #[test]
+    fn copying_the_same_text_again_counts_a_use_instead_of_a_row() {
+        let store = store();
+        store.push(&Content::Text("same".into())).unwrap();
+        store.push(&Content::Text("same".into())).unwrap();
+        store.push(&Content::Text("other".into())).unwrap();
+
+        let items = store.list("", 10).unwrap();
+        assert_eq!(items.len(), 2, "identical copies must fold into one row");
+        let same = items.iter().find(|item| item.preview() == "same").unwrap();
+        assert_eq!(same.uses, 2, "the counter is the record of the second copy");
+        let other = items.iter().find(|item| item.preview() == "other").unwrap();
+        assert_eq!(other.uses, 1);
+
+        // Picking it is a use too, and every read path reports the same number.
+        store.touch(same.id).unwrap();
+        let reread = store.list("", 10).unwrap();
+        let same = reread.iter().find(|item| item.preview() == "same").unwrap();
+        assert_eq!(same.uses, 3);
+        let found = store.search("same", 10).unwrap();
+        assert_eq!(found.iter().map(|item| item.uses).max(), Some(3));
+    }
+
+    #[test]
+    fn an_upgrade_to_v3_keeps_every_row_and_starts_its_counter() {
+        // A v2 file: the `items` table as this build wrote it before `uses`
+        // existed, with the version number that says so.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 kind TEXT NOT NULL, text TEXT, data BLOB, mime TEXT,
+                 width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0,
+                 hash TEXT NOT NULL UNIQUE,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL
+             );
+             INSERT INTO items (kind, text, hash, pinned, created_at, last_used_at)
+             VALUES ('text', 'survived the upgrade', 'h1', 1, 10, 20),
+                    ('text', 'also kept', 'h2', 0, 11, 21);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+        let store = Store::from_conn(conn).unwrap();
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
+        let items = store.list("", 10).unwrap();
+        let previews: Vec<String> = items.iter().map(Item::preview).collect();
+        assert_eq!(previews.len(), 2, "rows: {previews:?}");
+        assert!(previews.contains(&"survived the upgrade".to_string()));
+        // Everything that was pinned stays pinned, and the new column starts at
+        // one rather than at zero: the text is in that history twice over.
+        assert!(items.iter().any(|item| item.pinned));
+        assert!(items.iter().all(|item| item.uses == 1));
+
+        // Migrating again changes nothing, and does not try to add the column
+        // a second time.
+        migrate(&store.conn, None).unwrap();
+        assert_eq!(store.list("", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_prototypes_use_count_is_carried_over() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clipboard_items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL,
+                 content_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,
+                 last_used_at INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0,
+                 pinned INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO clipboard_items (content, content_hash, created_at, last_used_at, use_count)
+             VALUES ('copied a lot', 'h1', 1, 1, 7),
+                    ('copied never', 'h2', 1, 1, 0);",
+        )
+        .unwrap();
+
+        let store = Store::from_conn(conn).unwrap();
+        let items = store.list("", 10).unwrap();
+        let counted = items
+            .iter()
+            .find(|item| item.preview() == "copied a lot")
+            .expect("the row the prototype counted");
+        assert_eq!(counted.uses, 7);
+        let never = items
+            .iter()
+            .find(|item| item.preview() == "copied never")
+            .expect("the row the prototype never counted");
+        assert_eq!(never.uses, 1, "zero uses is not a count, it is no count");
+    }
+
+    #[test]
+    fn image_rows_report_their_encoded_size() {
+        let store = store();
+        store
+            .push(&Content::Image {
+                mime: "image/png".into(),
+                data: vec![7u8; 4096],
+                width: 12,
+                height: 34,
+            })
+            .unwrap();
+        store
+            .push(&Content::Text("text has no byte size to show".into()))
+            .unwrap();
+        let items = store.list("", 10).unwrap();
+        let image = items.iter().find(|item| item.is_image()).unwrap();
+        assert_eq!(image.bytes, 4096);
+        assert_eq!((image.width, image.height), (12, 34));
+        let text = items.iter().find(|item| !item.is_image()).unwrap();
+        assert_eq!(text.bytes, 0, "a size label on a text row would be a lie");
+    }
+
+    #[test]
+    fn snippets_are_added_listed_and_removed() {
+        let store = store();
+        let (first, added) = store.snippet_add("", "my address\nSomewhere 1").unwrap();
+        assert!(added);
+        // The same text is the same snippet: no second row, and a new label
+        // replaces the old one.
+        let (again, added) = store
+            .snippet_add("home", "my address\nSomewhere 1")
+            .unwrap();
+        assert!(!added);
+        assert_eq!(first, again);
+        let (second, _) = store.snippet_add("bank", "IBAN 0000").unwrap();
+
+        let snippets = store.snippets().unwrap();
+        assert_eq!(snippets.len(), 2);
+        assert_eq!(snippets[0].label, "home");
+        assert_eq!(snippets[1].label, "bank");
+        assert_eq!(snippets[0].preview(), "my address");
+        assert_eq!(
+            store.snippet_text(second).unwrap().as_deref(),
+            Some("IBAN 0000")
+        );
+        assert_eq!(store.snippet_text(999).unwrap(), None);
+
+        assert!(store.snippet_delete(first).unwrap());
+        assert!(!store.snippet_delete(first).unwrap());
+        assert_eq!(store.snippets().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_snippet_without_a_label_names_itself() {
+        assert_eq!(snippet_label("given", "ignored"), "given");
+        assert_eq!(snippet_label("  ", "first line\nsecond"), "first line");
+        assert_eq!(snippet_label("", "\n\nthird line"), "third line");
+        assert_eq!(snippet_label("", "   "), "snippet");
+        // Long values are shortened rather than wrapped across the row.
+        assert_eq!(snippet_label("", &"x".repeat(200)).chars().count(), 40);
+    }
+
+    #[test]
+    fn snippets_survive_the_limits_that_clear_a_history() {
+        let store = store();
+        store.snippet_add("", "keep me").unwrap();
+        store.push(&Content::Text("a copy".into())).unwrap();
+        store.clear().unwrap();
+        // A snippet is not a copy and must not be swept up with them.
+        assert_eq!(store.snippets().unwrap().len(), 1);
+        assert_eq!(store.list("", 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_tally_counts_what_each_tab_would_show() {
+        use crate::kind::{Category, Tab};
+        let store = store();
+        store.push(&Content::Text("a note".into())).unwrap();
+        store
+            .push(&Content::Text("someone@example.com".into()))
+            .unwrap();
+        store
+            .push(&Content::Text("https://example.com/x".into()))
+            .unwrap();
+        store
+            .push(&Content::Text(
+                "ghp_0123456789abcdefghijklmnopqrstuvwx".into(),
+            ))
+            .unwrap();
+        store
+            .push(&Content::Image {
+                mime: "image/png".into(),
+                data: vec![0u8; 32],
+                width: 2,
+                height: 2,
+            })
+            .unwrap();
+        let secret = store
+            .list("", 10)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.category() == Category::Secret)
+            .unwrap();
+        store.set_pinned(secret.id, true).unwrap();
+
+        let tally = store.tally("", 100).unwrap();
+        assert_eq!(tally.get(Tab::All), 5);
+        assert_eq!(tally.get(Tab::Pinned), 1);
+        assert_eq!(tally.get(Tab::Text), 1);
+        assert_eq!(tally.get(Tab::Emails), 1);
+        assert_eq!(tally.get(Tab::Links), 1);
+        assert_eq!(tally.get(Tab::Secrets), 1);
+        assert_eq!(tally.get(Tab::Images), 1);
+
+        // With a needle the tally describes the search, not the history, and a
+        // search never matches an image for the same reason the tab shows none.
+        let tally = store.tally("example", 100).unwrap();
+        assert_eq!(tally.get(Tab::All), 2);
+        assert_eq!(tally.get(Tab::Images), 0);
     }
 }

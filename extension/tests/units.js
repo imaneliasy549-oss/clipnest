@@ -12,9 +12,13 @@
 import {
     FINGERPRINT_BYTES,
     FULL_HASH_LIMIT,
+    applicationOf,
     applyConfig,
     imageKey,
+    isUnknownMethodError,
     pickImageMimetype,
+    pushMethod,
+    pushSignature,
     readStalled,
     refusalOf,
     textKey,
@@ -243,6 +247,42 @@ eq(refusalOf({deepUnpack: () => [false, 'image-too-big']}), 'image-too-big',
     'the reason travels back');
 eq(refusalOf({deepUnpack: () => [false, '']}), 'refused',
     'a refusal without a reason is still a refusal');
+
+// ---------------------------------------------------------------------------
+section('the calls that carry an application name');
+
+// The daemon grew `PushTextFrom`/`PushImageFrom` so the user's skip list can be
+// matched against the application a copy came from. Sending the wrong signature
+// is a copy the daemon never sees, so both spellings are checked here rather
+// than discovered on a user's machine.
+eq(pushMethod('text', true), 'PushTextFrom', 'text with an application name');
+eq(pushMethod('text', false), 'PushText', 'text without one, for an older daemon');
+eq(pushMethod('image', true), 'PushImageFrom', 'an image with an application name');
+eq(pushMethod('image', false), 'PushImage', 'an image without one');
+eq(pushSignature('text', true), '(ss)', 'text and a name');
+eq(pushSignature('text', false), '(s)', 'text alone');
+eq(pushSignature('image', true), '(says)', 'mimetype, bytes and a name');
+eq(pushSignature('image', false), '(say)', 'mimetype and bytes');
+
+// Only "there is no such method" is worth retrying another way: everything else
+// is the daemon being unavailable, which must keep its own answer.
+ok(isUnknownMethodError('GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such method PushTextFrom'),
+    'an unknown method is recognized');
+ok(isUnknownMethodError('org.freedesktop.DBus.Error.UnknownMethod: No such interface "dev.clipnest.Daemon" on object at path /dev/clipnest/Daemon'),
+    'so is a missing interface, which is what an old daemon answers');
+ok(!isUnknownMethodError('org.freedesktop.DBus.Error.ServiceUnknown: not provided by any .service file'),
+    'a missing daemon is not an unknown method');
+ok(!isUnknownMethodError('GDBus.Error:org.freedesktop.DBus.Error.NoReply'),
+    'neither is a timeout');
+ok(!isUnknownMethodError(undefined), 'and nothing at all is not one either');
+
+// The application name is only ever a hint, so a missing one is an empty string
+// rather than a refusal to send.
+eq(applicationOf('org.gnome.Nautilus'), 'org.gnome.Nautilus', 'the window class is sent as it is');
+eq(applicationOf('  keepassxc  '), 'keepassxc', 'surrounding space is not part of a name');
+eq(applicationOf(null), '', 'no window means no name');
+eq(applicationOf(undefined), '', 'and neither does an empty shell');
+eq(applicationOf('x'.repeat(400)).length, 128, 'a silly-long name is capped');
 
 log('');
 if (failures === 0) {

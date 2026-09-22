@@ -7,8 +7,9 @@ use adw::prelude::*;
 use glib::variant::ToVariant;
 use gtk::{gdk, glib};
 
-use crate::db::{now_ms, Content, Item, Store};
+use crate::db::{now_ms, Content, Item, Snippet, Store};
 use crate::i18n::{self, t};
+use crate::kind::{self, Category, Tab};
 use crate::paste::{self, Accelerator};
 use crate::search;
 
@@ -35,6 +36,10 @@ const NAME_REPLY_ALREADY_OWNER: u32 = 4;
 const TEXTURE_BUDGET_BYTES: i64 = 96 * 1024 * 1024;
 /// Rows this far outside the viewport keep their thumbnail.
 const VIEWPORT_MARGIN: f64 = 240.0;
+/// How many rows a rebuild reads at least. See `candidate_window`: the tabs and
+/// their badges are counted over this, so it is the difference between "the
+/// Images tab is empty" and "there are no images".
+const REBUILD_WINDOW: i64 = 300;
 
 /// The clipboard itself lives inside gnome-shell on Wayland (Mutter implements
 /// no data-control protocol, so a plain background process cannot read it), so
@@ -49,6 +54,24 @@ const IFACE_XML: &str = r#"<node>
     <method name="PushImage">
       <arg type="s" name="mime" direction="in"/>
       <arg type="ay" name="data" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+      <arg type="s" name="reason" direction="out"/>
+    </method>
+    <!-- The same two calls with the name of the application the copy came
+         from, which is what the skip list is matched against. Separate methods
+         rather than an extra argument: an extension from an older build keeps
+         calling `PushText` and keeps working, and an extension from a newer one
+         falls back to it when the daemon does not know these yet. -->
+    <method name="PushTextFrom">
+      <arg type="s" name="text" direction="in"/>
+      <arg type="s" name="application" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+      <arg type="s" name="reason" direction="out"/>
+    </method>
+    <method name="PushImageFrom">
+      <arg type="s" name="mime" direction="in"/>
+      <arg type="ay" name="data" direction="in"/>
+      <arg type="s" name="application" direction="in"/>
       <arg type="b" name="accepted" direction="out"/>
       <arg type="s" name="reason" direction="out"/>
     </method>
@@ -106,6 +129,18 @@ const IFACE_XML: &str = r#"<node>
     <method name="Config">
       <arg type="a(ss)" name="settings" direction="out"/>
     </method>
+    <!-- The panel's own query, so `clipnest list --tab links` and the tab in the
+         window are the same question asked of the same code. -->
+    <method name="Browse">
+      <arg type="s" name="needle" direction="in"/>
+      <arg type="u" name="limit" direction="in"/>
+      <arg type="s" name="tab" direction="in"/>
+      <arg type="a(ussuub)" name="items" direction="out"/>
+    </method>
+    <method name="Categories">
+      <arg type="u" name="window" direction="in"/>
+      <arg type="a(ss)" name="counts" direction="out"/>
+    </method>
     <method name="Refresh"/>
     <method name="Reload">
       <arg type="a(ss)" name="settings" direction="out"/>
@@ -131,48 +166,300 @@ const IFACE_XML: &str = r#"<node>
   </interface>
 </node>"#;
 
-const CSS: &str = "
-window.clipnest-window { background: transparent; }
-.clipnest-panel {
-  background-color: @window_bg_color;
-  border-radius: 14px;
-  border: 1px solid alpha(currentColor, 0.15);
+/// The panel's own colours, one set per theme.
+///
+/// Written out rather than referenced from libadwaita's named colours because a
+/// palette that cannot be looked at cannot be checked: `the_palette_stays_readable`
+/// measures the contrast of every pair below, in both themes, so a colour added
+/// here is a colour that has been through that test.
+///
+/// It is still a *libadwaita* palette in spirit - flat surfaces, one accent, no
+/// gradients - so the panel reads as part of the desktop rather than as a
+/// separate application sitting on top of it.
+struct Palette {
+    /// The panel background, and the colour text sits on.
+    surface: &'static str,
+    /// Ordinary text.
+    on_surface: &'static str,
+    /// Secondary text: the time, the size, the footer.
+    dim: &'static str,
+    /// The accent: selected rows, the pin, the tab that is on.
+    accent: &'static str,
+    /// Text drawn *on* the accent.
+    on_accent: &'static str,
+    /// A row under the pointer.
+    hover: &'static str,
+    /// The selected row, and text on it.
+    selected: &'static str,
+    on_selected: &'static str,
+    /// A pinned row: the same surface, tinted towards the accent.
+    pinned: &'static str,
+    /// A credential: the one thing here that is meant to catch the eye.
+    secret: &'static str,
+    /// Hairlines: the panel edge, the separators.
+    border: &'static str,
 }
-.clipnest-search { margin: 10px 10px 6px 10px; }
-.clipnest-list { background: transparent; }
-.clipnest-list > row { border-radius: 9px; margin: 0 6px 2px 6px; }
-.clipnest-list > row:selected { background-color: alpha(@accent_bg_color, 0.85); }
+
+const LIGHT: Palette = Palette {
+    surface: "#ffffff",
+    on_surface: "#1c1b22",
+    dim: "#5b5870",
+    accent: "#5b45c8",
+    on_accent: "#ffffff",
+    hover: "#f2effc",
+    selected: "#e4ddfb",
+    on_selected: "#251a54",
+    pinned: "#f7f4ff",
+    secret: "#a3271f",
+    border: "#e2ddf0",
+};
+
+const DARK: Palette = Palette {
+    surface: "#1d1a28",
+    on_surface: "#f3f1fa",
+    dim: "#b6b0c9",
+    accent: "#bda9ff",
+    on_accent: "#241b45",
+    hover: "#2a253a",
+    selected: "#3a3163",
+    on_selected: "#f7f5ff",
+    pinned: "#272237",
+    secret: "#ffb3aa",
+    border: "#332d47",
+};
+
+/// The stylesheet, with the palette of the theme in force spliced in.
+///
+/// The body is a plain string rather than another `format!` argument so its
+/// braces stay braces: CSS is braces, and escaping every one of them is how a
+/// stylesheet ends up with a rule nobody can read.
+fn css(dark: bool) -> String {
+    let palette = if dark { &DARK } else { &LIGHT };
+    format!(
+        "@define-color clipnest_surface {surface};\n\
+         @define-color clipnest_on_surface {on_surface};\n\
+         @define-color clipnest_dim {dim};\n\
+         @define-color clipnest_accent {accent};\n\
+         @define-color clipnest_on_accent {on_accent};\n\
+         @define-color clipnest_hover {hover};\n\
+         @define-color clipnest_selected {selected};\n\
+         @define-color clipnest_on_selected {on_selected};\n\
+         @define-color clipnest_pinned {pinned};\n\
+         @define-color clipnest_secret {secret};\n\
+         @define-color clipnest_border {border};\n\
+         {body}",
+        surface = palette.surface,
+        on_surface = palette.on_surface,
+        dim = palette.dim,
+        accent = palette.accent,
+        on_accent = palette.on_accent,
+        hover = palette.hover,
+        selected = palette.selected,
+        on_selected = palette.on_selected,
+        pinned = palette.pinned,
+        secret = palette.secret,
+        border = palette.border,
+        body = CSS_BODY,
+    )
+}
+
+/// The part of the stylesheet that does not change with the theme.
+const CSS_BODY: &str = "
+window.clipnest-window {
+  background: transparent;
+  color: @clipnest_on_surface;
+}
+.clipnest-panel {
+  background-color: @clipnest_surface;
+  border: 1px solid @clipnest_border;
+  border-radius: 16px;
+}
+.clipnest-search {
+  margin: 12px 12px 6px 12px;
+}
+.clipnest-tabs {
+  margin: 0 6px 6px 6px;
+}
+.clipnest-tab {
+  padding: 2px 8px;
+  border-radius: 10px;
+  margin: 0 2px;
+}
+.clipnest-tab:checked {
+  background-color: @clipnest_selected;
+  color: @clipnest_on_selected;
+}
+.clipnest-tab-count {
+  opacity: 0.6;
+  font-size: 0.78em;
+}
+.clipnest-tab:checked .clipnest-tab-count {
+  opacity: 0.85;
+}
+.clipnest-list {
+  background: transparent;
+  color: @clipnest_on_surface;
+}
+/* Cards, not lines: a row is one entry, so it is drawn as one object. */
+.clipnest-list > row {
+  background-color: transparent;
+  border-radius: 12px;
+  margin: 1px 8px 3px 8px;
+  padding: 3px 2px;
+}
+.clipnest-list > row:hover {
+  background-color: @clipnest_hover;
+}
+.clipnest-list > row:selected {
+  background-color: @clipnest_selected;
+}
+.clipnest-list > row:selected label {
+  color: @clipnest_on_selected;
+}
+/* A pinned entry keeps a tint of the accent, so a section header is not the
+   only thing telling the two apart. */
+.clipnest-list > row.pinned {
+  background-color: @clipnest_pinned;
+}
+.clipnest-list > row.pinned:selected {
+  background-color: @clipnest_selected;
+}
+.clipnest-heading {
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  opacity: 0.55;
+  margin: 8px 16px 2px 16px;
+}
+.clipnest-kind {
+  opacity: 0.9;
+  margin: 0 2px;
+}
+.clipnest-kind image {
+  -gtk-icon-size: 16px;
+}
+.clipnest-title {
+  font-weight: 600;
+}
+.clipnest-meta {
+  opacity: 0.75;
+  font-size: 0.85em;
+}
+.clipnest-time {
+  opacity: 0.55;
+  font-size: 0.8em;
+}
+.clipnest-count {
+  opacity: 0.7;
+  font-size: 0.75em;
+  padding: 0 6px;
+  border-radius: 999px;
+  background-color: @clipnest_hover;
+}
 .clipnest-thumb {
-  border-radius: 8px;
+  border-radius: 10px;
   background-color: alpha(currentColor, 0.06);
   min-width: 88px;
   min-height: 56px;
 }
-.clipnest-meta { opacity: 0.75; }
-.clipnest-time { opacity: 0.45; font-size: 0.8em; }
-.clipnest-pin { opacity: 0.3; min-width: 28px; min-height: 28px; padding: 0; }
-.clipnest-pin.pinned { opacity: 1; color: @accent_color; }
-.clipnest-empty { opacity: 0.5; padding: 28px; }
-.clipnest-hint { opacity: 0.5; font-size: 0.85em; margin: 6px 12px 10px 12px; }
+.clipnest-pin {
+  opacity: 0.35;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+}
+.clipnest-pin image {
+  -gtk-icon-size: 14px;
+}
+.clipnest-pin.pinned {
+  opacity: 1;
+  color: @clipnest_accent;
+}
+.clipnest-secret {
+  color: @clipnest_secret;
+}
+.clipnest-empty-title {
+  font-weight: 700;
+  opacity: 0.75;
+}
+.clipnest-empty-body {
+  opacity: 0.55;
+  font-size: 0.9em;
+}
+.clipnest-empty {
+  padding: 34px 22px;
+}
+.clipnest-footer {
+  margin: 2px 14px 10px 14px;
+}
+.clipnest-hint {
+  opacity: 0.6;
+  font-size: 0.82em;
+}
+.clipnest-keys {
+  opacity: 0.45;
+  font-size: 0.76em;
+}
 ";
+
+/// What one row of the list is.
+///
+/// The list is not simply the history: it also holds the saved snippets and the
+/// headings that separate them, and the order of rows is not the order of
+/// entries. Everything that navigates - the arrows, `Alt+1`, the context menu -
+/// goes through these, so a heading can never be "selected" into an action and a
+/// snippet is never mistaken for the entry at the same position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slice {
+    /// A heading: `Snippets`, `Pinned`.
+    Heading,
+    /// A saved snippet, by index into `Ui::snippets`.
+    Snippet(usize),
+    /// A history entry, by index into `Ui::items`.
+    Item(usize),
+}
 
 struct Ui {
     store: Rc<Store>,
     window: adw::ApplicationWindow,
+    /// The rounded card inside the window, kept so it can slide while the window
+    /// fades: a window cannot be moved by a client on Wayland, a widget can.
+    panel: gtk::Box,
     search: gtk::SearchEntry,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     popover: gtk::PopoverMenu,
+    /// The tabs, their toggle and their count badge, in `Tab::ALL` order.
+    tabs: Vec<(kind::Tab, gtk::ToggleButton, gtk::Label)>,
+    /// The tab in force.
+    tab: Cell<kind::Tab>,
+    /// The history entries currently shown, in the order they are drawn.
     items: RefCell<Vec<Item>>,
-    /// One entry per row in `items`, for images only.
+    /// The saved snippets currently shown.
+    snippets: RefCell<Vec<Snippet>>,
+    /// One entry per list row, headings included, so a row index can be turned
+    /// into the thing it stands for.
+    slices: RefCell<Vec<Slice>>,
+    /// One entry per list row, for images only.
     pictures: RefCell<Vec<Option<gtk::Picture>>>,
+    /// One entry per list row, for credentials only: the label and the two ways
+    /// of writing it, so the selected row can show its text and the rest cannot.
+    masked: RefCell<Vec<Option<Masked>>>,
     /// Decoded thumbnails, keyed by item id and bounded by
     /// `TEXTURE_BUDGET_BYTES` rather than by a row count.
     textures: RefCell<Budgeted<gdk::Texture>>,
-    /// Row the context menu was opened on.
-    menu_target: RefCell<Option<i64>>,
-    /// The line under the list, which changes when nothing can be pasted yet.
+    /// Row the context menu was opened on, as a list position.
+    menu_target: RefCell<Option<usize>>,
+    /// The counts line at the bottom of the panel.
+    footer: gtk::Label,
+    /// The keys line under it, which changes when nothing can be pasted yet.
     hint: gtk::Label,
+    /// The context-menu actions, by name, so the menu can enable and disable
+    /// them for the row it was opened on.
+    actions: RefCell<HashMap<String, gio::SimpleAction>>,
+    /// Bumped on every animation, so a fade that is superseded stops writing to
+    /// a window that has moved on.
+    animation: Cell<u32>,
     /// Set when the history changed while the panel was hidden. The list is then
     /// rebuilt on the next `show` instead of on every single copy.
     dirty: Cell<bool>,
@@ -282,16 +569,20 @@ pub enum Refusal {
     SwitchedOff,
     /// An empty payload, which is what a cancelled copy looks like.
     Empty,
+    /// The copy came from an application the user listed in `skip_apps`. Not a
+    /// failure: the whole point is that it is not recorded.
+    SkippedApp,
 }
 
 impl Refusal {
     /// Every reason, in the order the counters and the report use.
-    const ALL: [Refusal; 5] = [
+    const ALL: [Refusal; 6] = [
         Refusal::TextTooBig,
         Refusal::ImageTooBig,
         Refusal::Undecodable,
         Refusal::SwitchedOff,
         Refusal::Empty,
+        Refusal::SkippedApp,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -301,6 +592,7 @@ impl Refusal {
             Refusal::Undecodable => "image-undecodable",
             Refusal::SwitchedOff => "capture-off",
             Refusal::Empty => "empty",
+            Refusal::SkippedApp => "skipped-app",
         }
     }
 }
@@ -497,11 +789,11 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         }
     };
 
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(CSS);
+    let style = gtk::CssProvider::new();
+    style.load_from_data(&css(adw::StyleManager::default().is_dark()));
     gtk::style_context_add_provider_for_display(
         &display,
-        &provider,
+        &style,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
@@ -514,6 +806,8 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     search.set_placeholder_text(Some(t("Search the history")));
     search.add_css_class("clipnest-search");
 
+    let (tabstrip, tabs) = tab_bar();
+
     let list = gtk::ListBox::new();
     list.add_css_class("clipnest-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
@@ -525,26 +819,39 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         .child(&list)
         .build();
 
+    // The footer: what is in the list on the left, what the keys do on the
+    // right. The permission note is the same label the panel always had, so
+    // nothing that used to be said out loud stopped being said.
+    let footer = gtk::Label::new(None);
+    footer.add_css_class("clipnest-hint");
+    footer.set_xalign(0.0);
+    footer.set_hexpand(true);
+
     let hint = gtk::Label::new(None);
-    hint.add_css_class("clipnest-hint");
-    hint.set_xalign(0.0);
+    hint.add_css_class("clipnest-keys");
+    hint.set_xalign(1.0);
     hint.set_wrap(true);
     hint.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    hint.set_lines(2);
     set_hint(&hint, &daemon.store);
+
+    let status = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    status.add_css_class("clipnest-footer");
+    status.append(&footer);
+    status.append(&hint);
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.add_css_class("clipnest-panel");
     panel.append(&search);
+    panel.append(&tabstrip);
     panel.append(&scroller);
-    panel.append(&hint);
+    panel.append(&status);
 
     let window = adw::ApplicationWindow::builder()
         .application(&daemon.app)
         .decorated(false)
         .resizable(false)
-        .default_width(480)
-        .default_height(480)
+        .default_width(520)
+        .default_height(520)
         .content(&panel)
         .build();
     window.add_css_class("clipnest-window");
@@ -552,6 +859,8 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
 
     let menu = gio::Menu::new();
     menu.append(Some(t("Copy")), Some("win.copy"));
+    menu.append(Some(t("Copy as plain text")), Some("win.plain"));
+    menu.append(Some(t("Preview")), Some("win.preview"));
     menu.append(Some(t("Pin / unpin")), Some("win.pin"));
     menu.append(Some(t("Delete")), Some("win.delete"));
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
@@ -559,15 +868,24 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     let ui = Rc::new(Ui {
         store: daemon.store.clone(),
         window: window.clone(),
+        panel: panel.clone(),
         search: search.clone(),
         list: list.clone(),
         scroller: scroller.clone(),
         popover,
+        tabs,
+        tab: Cell::new(Tab::All),
         items: RefCell::new(Vec::new()),
+        snippets: RefCell::new(Vec::new()),
+        slices: RefCell::new(Vec::new()),
         pictures: RefCell::new(Vec::new()),
+        masked: RefCell::new(Vec::new()),
         textures: RefCell::new(Budgeted::new(TEXTURE_BUDGET_BYTES)),
         menu_target: RefCell::new(None),
+        actions: RefCell::new(HashMap::new()),
+        footer,
         hint,
+        animation: Cell::new(0),
         dirty: Cell::new(false),
     });
 
@@ -579,17 +897,54 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         });
     }
 
-    {
+    for (tab, button, _) in &ui.tabs {
         let ui = ui.clone();
-        list.connect_row_activated(move |_, row| activate_row(&ui, row.index()));
+        let tab = *tab;
+        button.connect_toggled(move |button| {
+            // A group turns the others off by itself, so only the one that came
+            // on says anything - and only when it is a different tab from the
+            // one already shown, or switching tabs by hand would rebuild the
+            // list twice.
+            if !button.is_active() || ui.tab.get() == tab {
+                return;
+            }
+            ui.tab.set(tab);
+            refresh(&ui);
+        });
     }
 
-    // Clicking away dismisses the panel, like the Windows clipboard popup.
-    window.connect_notify_local(Some("is-active"), |window, _| {
-        if window.is_visible() && !window.is_active() {
-            window.set_visible(false);
-        }
+    {
+        let ui = ui.clone();
+        list.connect_row_activated(move |_, row| activate_pos(&ui, row.index() as usize));
+    }
+
+    {
+        let ui = ui.clone();
+        list.connect_selected_rows_changed(move |_| apply_masking(&ui));
+    }
+
+    // The theme can change while the daemon runs (`gsettings set …
+    // color-scheme prefer-dark`), so the stylesheet is rebuilt rather than
+    // loaded once at startup.
+    // The clone the daemon keeps is the one that outlives this function: the
+    // display holds the provider, so reloading it is what changes the colours.
+    adw::StyleManager::default().connect_dark_notify(move |manager| {
+        style.load_from_data(&css(manager.is_dark()));
     });
+
+    // Clicking away dismisses the panel, like the Windows clipboard popup.
+    {
+        let weak = Rc::downgrade(&ui);
+        window.connect_notify_local(Some("is-active"), move |window, _| {
+            if window.is_visible() && !window.is_active() {
+                if let Some(ui) = weak.upgrade() {
+                    hide_panel(&ui);
+                } else {
+                    window.set_visible(false);
+                }
+            }
+        });
+    }
 
     {
         let ui = ui.clone();
@@ -618,30 +973,136 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     }
 
     install_actions(&window, &ui);
+    select_tab(&ui, ui.store.config().default_tab);
     rebuild(&ui, "");
     Some(ui)
 }
 
-/// Copy / pin / delete for the row the context menu was opened on.
+/// The tab strip: one toggle per tab, each with its own count.
+///
+/// Returned separately from the panel so the badges can be rewritten on every
+/// rebuild: a count that is only right on the first draw is worse than no count.
+fn tab_bar() -> (
+    gtk::ScrolledWindow,
+    Vec<(Tab, gtk::ToggleButton, gtk::Label)>,
+) {
+    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    strip.add_css_class("clipnest-tabs");
+    let mut first: Option<gtk::ToggleButton> = None;
+    let mut tabs = Vec::new();
+
+    for tab in Tab::ALL {
+        let button = gtk::ToggleButton::new();
+        button.add_css_class("clipnest-tab");
+        let inner = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        inner.append(&gtk::Label::new(Some(t(tab.label()))));
+        let count = gtk::Label::new(Some("0"));
+        count.add_css_class("clipnest-tab-count");
+        inner.append(&count);
+        button.set_child(Some(&inner));
+        // One group, so exactly one tab is on at a time without any bookkeeping.
+        match &first {
+            Some(first) => button.set_group(Some(first)),
+            None => first = Some(button.clone()),
+        }
+        strip.append(&button);
+        tabs.push((tab, button, count));
+    }
+
+    // The strip can be wider than the panel in a narrow window or a long
+    // translation, so it scrolls sideways rather than clipping a tab away.
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&strip)
+        .build();
+    (scroller, tabs)
+}
+
+/// Shows a tab without going through the rebuild the toggle would trigger.
+fn select_tab(ui: &Rc<Ui>, tab: Tab) {
+    // A tab the user switched off is not somewhere the panel may open on.
+    let tab = if tab == Tab::Secrets && !ui.store.config().passwords_tab {
+        Tab::All
+    } else {
+        tab
+    };
+    ui.tab.set(tab);
+    for (candidate, button, _) in &ui.tabs {
+        // Setting the state is what turns the others off: they are one group.
+        button.set_active(*candidate == tab);
+    }
+}
+
+/// Cycles the tabs, for the keyboard: the same order they are drawn in.
+fn step_tab(ui: &Rc<Ui>, delta: i32) {
+    let visible: Vec<Tab> = ui
+        .tabs
+        .iter()
+        .filter(|(_, button, _)| button.is_visible())
+        .map(|(tab, _, _)| *tab)
+        .collect();
+    let Some(index) = visible.iter().position(|tab| *tab == ui.tab.get()) else {
+        return;
+    };
+    let next = (index as i32 + delta).rem_euclid(visible.len() as i32) as usize;
+    let tab = visible[next];
+    ui.tab.set(tab);
+    for (candidate, button, _) in &ui.tabs {
+        button.set_active(*candidate == tab);
+    }
+    refresh(ui);
+}
+
+/// One entry of the context menu.
 type ActionHandler = fn(&Rc<Ui>, i64);
 
 fn install_actions(window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
-    let actions: [(&str, ActionHandler); 3] = [
+    let actions: [(&str, ActionHandler); 5] = [
         ("copy", |ui, id| {
             copy_item(ui, id, true);
         }),
+        ("plain", |ui, id| {
+            copy_plain_item(ui, id);
+        }),
+        ("preview", preview_item),
         ("pin", toggle_pin),
         ("delete", delete_item),
     ];
 
     for (name, handler) in actions {
         let action = gio::SimpleAction::new(name, None);
+        ui.actions
+            .borrow_mut()
+            .insert(name.to_string(), action.clone());
         let ui = ui.clone();
         action.connect_activate(move |_, _| {
             let target = *ui.menu_target.borrow();
-            let Some(id) = target else { return };
+            let Some(position) = target else { return };
             ui.popover.popdown();
-            handler(&ui, id);
+            // The menu is opened on a row; the action is about what that row
+            // stands for, which for a snippet is a snippet and not an entry.
+            match ui.slices.borrow().get(position).copied() {
+                Some(Slice::Item(index)) => {
+                    let id = ui.items.borrow().get(index).map(|item| item.id);
+                    if let Some(id) = id {
+                        handler(&ui, id);
+                    }
+                }
+                Some(Slice::Snippet(index)) => {
+                    if let Some(snippet) = ui.snippets.borrow().get(index) {
+                        let snippet = snippet.clone();
+                        match name {
+                            // A snippet can be copied, but pinning and deleting
+                            // history entries are not things it has.
+                            "copy" => copy_snippet(&ui, &snippet, false),
+                            "plain" => copy_snippet(&ui, &snippet, true),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
         });
         window.add_action(&action);
     }
@@ -680,7 +1141,17 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     // assuming the copy landed.
                     "PushText" => {
                         let outcome = match params.child_value(0).str() {
-                            Some(text) => store_text(&daemon, text),
+                            Some(text) => store_text(&daemon, text, ""),
+                            None => Err(daemon.refuse(Refusal::Empty, "an unreadable text")),
+                        };
+                        invocation.return_value(Some(
+                            &(outcome.is_ok(), reason_text(&outcome)).to_variant(),
+                        ));
+                    }
+                    "PushTextFrom" => {
+                        let application = params.child_value(1).str().unwrap_or("").to_string();
+                        let outcome = match params.child_value(0).str() {
+                            Some(text) => store_text(&daemon, text, &application),
                             None => Err(daemon.refuse(Refusal::Empty, "an unreadable text")),
                         };
                         invocation.return_value(Some(
@@ -690,7 +1161,16 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     "PushImage" => {
                         let mime = params.child_value(0).str().unwrap_or("").to_string();
                         let data = params.child_value(1).data_as_bytes().to_vec();
-                        let outcome = store_image(&daemon, &mime, data);
+                        let outcome = store_image(&daemon, &mime, data, "");
+                        invocation.return_value(Some(
+                            &(outcome.is_ok(), reason_text(&outcome)).to_variant(),
+                        ));
+                    }
+                    "PushImageFrom" => {
+                        let mime = params.child_value(0).str().unwrap_or("").to_string();
+                        let data = params.child_value(1).data_as_bytes().to_vec();
+                        let application = params.child_value(2).str().unwrap_or("").to_string();
+                        let outcome = store_image(&daemon, &mime, data, &application);
                         invocation.return_value(Some(
                             &(outcome.is_ok(), reason_text(&outcome)).to_variant(),
                         ));
@@ -703,7 +1183,7 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                             // Only a panel that currently holds keyboard focus is
                             // closed again; otherwise the shortcut re-summons it.
                             Some(ui) if ui.window.is_visible() && ui.window.is_active() => {
-                                ui.window.set_visible(false);
+                                hide_panel(&ui);
                             }
                             Some(ui) => show(&ui, &token),
                             None => eprintln!("clipnest: no display to open the panel on"),
@@ -715,7 +1195,7 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     "List" => {
                         let limit = panel_limit(&params.child_value(0));
                         let items = daemon.store.list("", limit).unwrap_or_default();
-                        invocation.return_value(Some(&(rows_of(&items),).to_variant()));
+                        invocation.return_value(Some(&one(rows_of(&items))));
                     }
                     "Search" => {
                         let needle = params.child_value(0).str().unwrap_or("").to_string();
@@ -723,7 +1203,7 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                         // The signature is unchanged, and deliberately so: the
                         // ranking got better, the protocol did not move.
                         let items = daemon.store.search(&needle, limit).unwrap_or_default();
-                        invocation.return_value(Some(&(rows_of(&items),).to_variant()));
+                        invocation.return_value(Some(&one(rows_of(&items))));
                     }
                     "GetItem" => {
                         let id = params.child_value(0).get::<u32>().unwrap_or(0) as i64;
@@ -783,14 +1263,14 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     "Paste" => {
                         let id = params.child_value(0).get::<u32>().unwrap_or(0) as i64;
                         let note = paste_entry(&daemon, id);
-                        invocation.return_value(Some(&(note,).to_variant()));
+                        invocation.return_value(Some(&one(note)));
                     }
                     // Asking for the permission is a separate step because it
                     // waits for a human: `clipnest paste-access` triggers this,
                     // then reports what happened.
                     "PreparePaste" => {
                         paste::request_access();
-                        invocation.return_value(Some(&(paste::status().note,).to_variant()));
+                        invocation.return_value(Some(&one(paste::status().note)));
                     }
                     "PasteStatus" => {
                         let status = paste::status();
@@ -816,7 +1296,7 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                         // gets to say how much that was.
                         let freed = daemon.store.delete(id).unwrap_or(0) as u64;
                         daemon.refresh_panel();
-                        invocation.return_value(Some(&(freed,).to_variant()));
+                        invocation.return_value(Some(&one(freed)));
                     }
                     "Clear" => {
                         let (removed, freed) = daemon.store.clear().unwrap_or((0, 0));
@@ -827,12 +1307,33 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     // often to look and how much it may send, and asking is the
                     // only way a settings file can change what it does.
                     "Config" => {
-                        invocation.return_value(Some(
-                            &(daemon.store.config().wire(),).to_variant(),
-                        ));
+                        invocation.return_value(Some(&one(daemon.store.config().wire())));
                     }
                     // After a `clipnest import` the history changed under us; the
                     // panel has to be told, since nothing went through PushText.
+                    "Browse" => {
+                        let needle = params.child_value(0).str().unwrap_or("").to_string();
+                        let limit = panel_limit(&params.child_value(1));
+                        let tab = params
+                            .child_value(2)
+                            .str()
+                            .and_then(Tab::parse)
+                            .unwrap_or(Tab::All);
+                        let (items, _) = browse(&daemon.store, &needle, limit, tab);
+                        invocation.return_value(Some(&one(rows_of(&items))));
+                    }
+                    "Categories" => {
+                        let window = panel_limit(&params.child_value(0));
+                        let tally = daemon
+                            .store
+                            .tally("", window)
+                            .unwrap_or_else(|_| kind::Tally::default());
+                        let counts: Vec<(String, String)> = Tab::ALL
+                            .iter()
+                            .map(|tab| (tab.as_str().to_string(), tally.get(*tab).to_string()))
+                            .collect();
+                        invocation.return_value(Some(&one(counts)));
+                    }
                     "Refresh" => {
                         daemon.refresh_panel_now();
                         invocation.return_value(None);
@@ -861,7 +1362,7 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     }
                     "Vacuum" => {
                         let freed = daemon.store.vacuum().unwrap_or(0) as u64;
-                        invocation.return_value(Some(&(freed,).to_variant()));
+                        invocation.return_value(Some(&one(freed)));
                     }
                     "Status" => {
                         let (total, images, pinned) = daemon.store.stats().unwrap_or((0, 0, 0));
@@ -959,6 +1460,26 @@ fn claim_bus_name(connection: &gio::DBusConnection) -> Result<(), String> {
 /// converts straight into that signature.
 type Rows = Vec<(u32, String, String, u32, u32, bool)>;
 
+/// A reply for a method with exactly one out argument.
+///
+/// D-Bus replies are always tuples, so a single value has to be wrapped even
+/// when there is only one of it - and glib refuses the unwrapped variant
+/// outright (`g_dbus_method_invocation_return_value_internal: assertion
+/// '(parameters == NULL) || g_variant_is_of_type (parameters,
+/// G_VARIANT_TYPE_TUPLE)' failed`) rather than sending something the caller can
+/// make sense of. The caller then simply times out, which is how this shipped:
+/// `Browse` and `Categories` were the two methods in 0.10 that returned a bare
+/// array, and *every* `clipnest list --tab` printed
+/// "daemon unavailable (Timeout was reached), reading the database directly"
+/// while unadorned `list` (which wraps) looked perfectly healthy.
+///
+/// So single-value replies all go through here, and
+/// `a_single_out_argument_is_replied_in_a_one_element_tuple` compares the types
+/// produced here against the interface below.
+fn one<T: glib::variant::ToVariant>(value: T) -> glib::Variant {
+    (value,).to_variant()
+}
+
 fn rows_of(items: &[Item]) -> Rows {
     items
         .iter()
@@ -985,10 +1506,13 @@ fn panel_limit(value: &glib::Variant) -> i64 {
 /// The answer is part of the D-Bus reply rather than a line on stderr: the
 /// caller is the one that can tell the user, and a refusal the caller cannot see
 /// is a copy that disappeared without a trace.
-fn store_text(daemon: &Daemon, text: &str) -> Result<(), Refusal> {
+fn store_text(daemon: &Daemon, text: &str, application: &str) -> Result<(), Refusal> {
     let config = daemon.store.config();
     if text.is_empty() {
         return Err(daemon.refuse(Refusal::Empty, "an empty text"));
+    }
+    if config.skips_app(application) {
+        return Err(daemon.refuse(Refusal::SkippedApp, &format!("a copy from {application}")));
     }
     if !config.takes_text() {
         return Err(daemon.refuse(Refusal::SwitchedOff, "text capture is off"));
@@ -1009,10 +1533,18 @@ fn store_text(daemon: &Daemon, text: &str) -> Result<(), Refusal> {
 }
 
 /// Records one copy of an image, or says why it was not recorded.
-fn store_image(daemon: &Daemon, mime: &str, data: Vec<u8>) -> Result<(), Refusal> {
+fn store_image(
+    daemon: &Daemon,
+    mime: &str,
+    data: Vec<u8>,
+    application: &str,
+) -> Result<(), Refusal> {
     let config = daemon.store.config();
     if data.is_empty() {
         return Err(daemon.refuse(Refusal::Empty, "an empty image"));
+    }
+    if config.skips_app(application) {
+        return Err(daemon.refuse(Refusal::SkippedApp, &format!("a copy from {application}")));
     }
     if !config.takes_images() {
         return Err(daemon.refuse(Refusal::SwitchedOff, "image capture is off"));
@@ -1067,25 +1599,70 @@ fn texture_from_bytes(data: &[u8]) -> Option<gdk::Texture> {
 
 fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+    let alt = state.contains(gdk::ModifierType::ALT_MASK);
 
-    // Checked up front so no key-variant guessing is needed for plain letters.
-    if ctrl {
-        if let Some(letter) = key.to_unicode().map(|ch| ch.to_ascii_lowercase()) {
-            if letter == 'p' {
-                pin_selected(ui);
+    // Alt+1..9 picks one of the first nine entries. Checked before anything else
+    // looks at the key, because a digit means nothing else here.
+    if alt && !ctrl {
+        if let Some(digit) = key.to_unicode().and_then(|ch| ch.to_digit(10)) {
+            if (1..=9).contains(&digit) {
+                activate_nth(ui, digit as usize - 1);
                 return glib::Propagation::Stop;
             }
         }
     }
 
+    // Checked up front so no key-variant guessing is needed for plain letters.
+    if ctrl {
+        if let Some(letter) = key.to_unicode().map(|ch| ch.to_ascii_lowercase()) {
+            match letter {
+                'p' if !shift => {
+                    pin_selected(ui);
+                    return glib::Propagation::Stop;
+                }
+                // Ctrl+Shift+V: the paste that drops formatting in every other
+                // application, so it is the same key here.
+                'v' if shift => {
+                    if let Some(id) = selected_pos(ui).and_then(|pos| item_id_at(ui, pos)) {
+                        copy_plain_item(ui, id);
+                    } else if let Some(snippet) =
+                        selected_pos(ui).and_then(|pos| snippet_at(ui, pos))
+                    {
+                        copy_snippet(ui, &snippet, true);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                // Ctrl+Tab walks the tabs, like every other application with a
+                // tab bar.
+                _ => {}
+            }
+        }
+        if matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+            step_tab(ui, if shift { -1 } else { 1 });
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::Page_Down || key == gdk::Key::Page_Up {
+            step_tab(ui, if key == gdk::Key::Page_Down { 1 } else { -1 });
+            return glib::Propagation::Stop;
+        }
+    }
+
     match key {
         gdk::Key::Escape => {
-            ui.window.set_visible(false);
+            if !ui.search.text().is_empty() {
+                // The first Escape clears the search, the second closes the
+                // panel: throwing away a query someone is looking at is not what
+                // closing usually means.
+                ui.search.set_text("");
+                return glib::Propagation::Stop;
+            }
+            hide_panel(ui);
             glib::Propagation::Stop
         }
         gdk::Key::Return | gdk::Key::KP_Enter => {
             if let Some(row) = ui.list.selected_row() {
-                activate_row(ui, row.index());
+                activate_pos(ui, row.index() as usize);
             }
             glib::Propagation::Stop
         }
@@ -1105,8 +1682,7 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
         // held it would silently swallow everything typed next; Shift+Tab walks
         // back. Arriving as `ISO_Left_Tab` is how the keyboard reports Shift+Tab.
         gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
-            let backwards =
-                key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
+            let backwards = key == gdk::Key::ISO_Left_Tab || shift;
             step_selection(ui, if backwards { -1 } else { 1 });
             glib::Propagation::Stop
         }
@@ -1127,53 +1703,121 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
             glib::Propagation::Stop
         }
         gdk::Key::Home => {
-            select_index(ui, 0);
+            if let Some(position) = first_selectable(ui) {
+                select_pos(ui, position);
+            }
             glib::Propagation::Stop
         }
         gdk::Key::End => {
-            let last = ui.items.borrow().len() as i32 - 1;
-            select_index(ui, last);
+            let last = ui.slices.borrow().len();
+            if let Some(position) = (0..last)
+                .rev()
+                .find(|position| is_selectable(ui, *position))
+            {
+                select_pos(ui, position);
+            }
             glib::Propagation::Stop
         }
         _ => glib::Propagation::Proceed,
     }
 }
 
-fn selected_id(ui: &Rc<Ui>) -> Option<i64> {
-    let index = ui.list.selected_row()?.index();
-    ui.items.borrow().get(index as usize).map(|item| item.id)
+/// The row the selection is on, as a position in the list.
+fn selected_pos(ui: &Rc<Ui>) -> Option<usize> {
+    Some(ui.list.selected_row()?.index() as usize)
+}
+
+/// The history entry id at a list position, if that row is one.
+fn item_id_at(ui: &Rc<Ui>, position: usize) -> Option<i64> {
+    match ui.slices.borrow().get(position).copied() {
+        Some(Slice::Item(index)) => ui.items.borrow().get(index).map(|item| item.id),
+        _ => None,
+    }
+}
+
+/// The snippet at a list position, if that row is one.
+fn snippet_at(ui: &Rc<Ui>, position: usize) -> Option<Snippet> {
+    match ui.slices.borrow().get(position).copied() {
+        Some(Slice::Snippet(index)) => ui.snippets.borrow().get(index).cloned(),
+        _ => None,
+    }
+}
+
+/// Whether a row stands for something that can be acted on.
+fn is_selectable(ui: &Rc<Ui>, position: usize) -> bool {
+    matches!(
+        ui.slices.borrow().get(position),
+        Some(Slice::Item(_)) | Some(Slice::Snippet(_))
+    )
 }
 
 fn pin_selected(ui: &Rc<Ui>) {
-    if let Some(id) = selected_id(ui) {
+    if let Some(id) = selected_pos(ui).and_then(|position| item_id_at(ui, position)) {
         toggle_pin(ui, id);
     }
 }
 
 fn delete_selected(ui: &Rc<Ui>) {
-    if let Some(id) = selected_id(ui) {
+    if let Some(id) = selected_pos(ui).and_then(|position| item_id_at(ui, position)) {
         delete_item(ui, id);
     }
 }
 
+/// Moves the selection by `delta` rows, skipping the headings.
+///
+/// A heading is not an entry: landing on one and pressing Enter would have to
+/// mean nothing, and a selection that cannot be acted on is a worse answer than
+/// moving past it.
 fn step_selection(ui: &Rc<Ui>, delta: i32) {
-    let count = ui.items.borrow().len() as i32;
+    let count = ui.slices.borrow().len() as i32;
     if count == 0 {
         return;
     }
     let current = ui.list.selected_row().map(|row| row.index()).unwrap_or(0);
-    select_index(ui, (current + delta).rem_euclid(count));
+    let step = if delta < 0 { -1 } else { 1 };
+    let mut position = current;
+    for _ in 0..delta.unsigned_abs() {
+        let started = position;
+        loop {
+            position = (position + step).rem_euclid(count);
+            // Stopping where it began keeps a list of nothing but headings from
+            // spinning forever.
+            if is_selectable(ui, position as usize) || position == started {
+                break;
+            }
+        }
+    }
+    select_pos(ui, position as usize);
 }
 
 /// Selects a row without stealing the focus from the search entry.
-fn select_index(ui: &Rc<Ui>, index: i32) {
-    let Some(row) = ui.list.row_at_index(index) else {
+fn select_pos(ui: &Rc<Ui>, position: usize) {
+    let Some(row) = ui.list.row_at_index(position as i32) else {
         return;
     };
     ui.list.select_row(Some(&row));
     row.grab_focus();
     scroll_row_into_view(ui, &row);
     ui.search.grab_focus();
+}
+
+/// Selects and picks the `nth` entry, counting rows that stand for something.
+///
+/// This is what `Alt+1` to `Alt+9` do, so the numbering follows the list the
+/// user is looking at rather than the history behind it - a heading does not
+/// consume a number.
+fn activate_nth(ui: &Rc<Ui>, nth: usize) {
+    let position = (0..ui.slices.borrow().len()).find(|position| {
+        is_selectable(ui, *position)
+            && (0..*position)
+                .filter(|before| is_selectable(ui, *before))
+                .count()
+                == nth
+    });
+    if let Some(position) = position {
+        select_pos(ui, position);
+        activate_pos(ui, position);
+    }
 }
 
 fn scroll_row_into_view(ui: &Rc<Ui>, row: &gtk::ListBoxRow) {
@@ -1191,11 +1835,111 @@ fn scroll_row_into_view(ui: &Rc<Ui>, row: &gtk::ListBoxRow) {
     }
 }
 
-fn activate_row(ui: &Rc<Ui>, index: i32) {
-    let id = ui.items.borrow().get(index as usize).map(|item| item.id);
-    if let Some(id) = id {
+/// Picks whatever the row at `position` stands for: an entry from the history,
+/// or a saved snippet.
+fn activate_pos(ui: &Rc<Ui>, position: usize) {
+    if let Some(id) = item_id_at(ui, position) {
         copy_item(ui, id, true);
+        return;
     }
+    if let Some(snippet) = snippet_at(ui, position) {
+        copy_snippet(ui, &snippet, false);
+    }
+}
+
+/// Puts a snippet on the clipboard, and pastes it when the session allows it.
+///
+/// A snippet is deliberately not a history entry: picking one copies it and
+/// leaves the history alone, so the texts a user keeps on hand never push the
+/// things they actually copied out of the list.
+fn copy_snippet(ui: &Rc<Ui>, snippet: &Snippet, plain: bool) {
+    let text = if plain {
+        kind::plain_text(&snippet.text)
+    } else {
+        snippet.text.clone()
+    };
+    copy_to_clipboard(&Content::Text(text));
+    close_then_paste(ui);
+}
+
+/// Closes the panel and types the paste shortcut into whatever gets the focus.
+///
+/// Shared by every path that pastes, so none of them can forget the order: hide
+/// first, or the keys go to our own search box.
+fn close_then_paste(ui: &Rc<Ui>) {
+    let accel = ui.store.config().paste_key;
+    if ui.window.is_visible() {
+        // Hidden at once rather than faded: `paste_when_focused` waits for the
+        // window to lose the focus, and a 130 ms fade is 130 ms of the wrong
+        // window being focused.
+        ui.animation.set(ui.animation.get() + 1);
+        ui.window.set_visible(false);
+    }
+    if let Some(accel) = accel {
+        paste_when_focused(ui, accel);
+    }
+}
+
+/// Copies the entry as plain text and pastes it, which is what `Ctrl+Shift+V`
+/// does in the panel.
+///
+/// Only text has a plain form: an image has no formatting to strip, so the key
+/// does nothing to one rather than pretending otherwise.
+fn copy_plain_item(ui: &Rc<Ui>, id: i64) {
+    let Some(Content::Text(text)) = ui.store.content(id).ok().flatten() else {
+        return;
+    };
+    let plain = kind::plain_text(&text);
+    copy_to_clipboard(&Content::Text(plain));
+    ui.store.touch(id).ok();
+    close_then_paste(ui);
+}
+
+/// Opens a full-size view of an image entry, or says why there is nothing to
+/// show.
+///
+/// The thumbnail in the list is deliberately small, and "which of these two
+/// screenshots is the one I want" is not a question a 88x56 picture answers.
+fn preview_item(ui: &Rc<Ui>, id: i64) {
+    let Some(Content::Image {
+        data,
+        width,
+        height,
+        ..
+    }) = ui.store.content(id).ok().flatten()
+    else {
+        return;
+    };
+    let Some(texture) = texture_from_bytes(&data) else {
+        return;
+    };
+
+    let window = adw::Window::builder()
+        .transient_for(&ui.window)
+        .modal(true)
+        .title(format!("{width}\u{00d7}{height}"))
+        .default_width(760)
+        .default_height(560)
+        .build();
+    let picture = gtk::Picture::for_paintable(&texture);
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .child(&picture)
+        .build();
+    // Clicking the preview closes it: the one thing a user tries, and the one
+    // thing that should not need aiming.
+    let click = gtk::GestureClick::new();
+    let weak = window.downgrade();
+    click.connect_pressed(move |_, _, _, _| {
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+    scroller.add_controller(click);
+    window.set_content(Some(&scroller));
+    window.present();
 }
 
 /// Puts an entry back on the clipboard and marks it as used. Needs no window,
@@ -1225,6 +1969,23 @@ fn copy_item(ui: &Rc<Ui>, id: i64, paste: bool) -> bool {
 }
 
 /// `Paste` over D-Bus: the same thing a click does, with an answer for the CLI.
+/// The line under the list: the keys, and - when it matters - why picking an
+/// entry will only copy it.
+fn keys_hint(store: &Store) -> String {
+    let keys = t("Ctrl+P pin \u{00b7} Ctrl+Shift+V plain \u{00b7} Alt+1-9 pick \u{00b7} Ctrl+Tab tabs \u{00b7} Esc close");
+    match store.config().paste_key.as_ref() {
+        None => format!("\u{21b5} {} \u{00b7} {keys}", t("Copy")),
+        Some(_) if paste::status().ready() => {
+            format!("\u{21b5} {} \u{00b7} {keys}", t("Copy and paste it"))
+        }
+        Some(_) => format!(
+            "\u{21b5} {} \u{00b7} {} \u{00b7} {keys}",
+            t("Copy"),
+            t("paste needs permission: clipnest paste-access")
+        ),
+    }
+}
+
 fn paste_entry(daemon: &Daemon, id: i64) -> String {
     let accel = daemon.store.config().paste_key.clone();
     let copied = match daemon.existing_panel() {
@@ -1296,19 +2057,7 @@ fn paste_when_focused(ui: &Rc<Ui>, accel: Accelerator) {
 /// The line under the list: the keys, and - when it matters - why picking an
 /// entry will only copy it.
 fn set_hint(hint: &gtk::Label, store: &Store) {
-    let keys = t("Press Ctrl+P to pin, Delete to remove, Esc to close");
-    let label = match store.config().paste_key.as_ref() {
-        None => format!("\u{21b5} {}    {keys}", t("Copy")),
-        Some(_) if paste::status().ready() => {
-            format!("\u{21b5} {}    {keys}", t("Copy and paste it"))
-        }
-        Some(_) => format!(
-            "\u{21b5} {} \u{00b7} {}    {keys}",
-            t("Copy"),
-            t("paste needs permission: clipnest paste-access")
-        ),
-    };
-    hint.set_text(&label);
+    hint.set_text(&keys_hint(store));
     // The short line is a summary; the full answer is what the paste thread last
     // said, and that can be long enough not to belong under a 480px list. The
     // reason's own advice is appended so a tooltip says what to do, not only
@@ -1347,7 +2096,14 @@ fn delete_item(ui: &Rc<Ui>, id: i64) {
     refresh(ui);
     let count = ui.items.borrow().len() as i32;
     if count > 0 {
-        select_index(ui, index.min(count - 1).max(0));
+        // The row that took its place, which is the one the eye lands on next.
+        let target = index.min(count - 1).max(0) as usize;
+        if let Some(position) = (0..ui.slices.borrow().len())
+            .filter(|position| is_selectable(ui, *position))
+            .nth(target)
+        {
+            select_pos(ui, position);
+        }
     }
 }
 
@@ -1380,55 +2136,355 @@ fn refresh(ui: &Rc<Ui>) {
     rebuild(ui, &query);
 }
 
+/// The entries a tab shows for a query, best first, with the counts for every
+/// tab's badge.
+///
+/// The panel and `clipnest list --tab` both come through here, so the window and
+/// the command line cannot answer the same question differently - which is the
+/// whole reason this is one function instead of two similar ones.
+///
+/// The counts describe the same window the entries came from: a badge can never
+/// promise more rows than clicking the tab produces.
+pub(crate) fn browse(
+    store: &Store,
+    needle: &str,
+    limit: i64,
+    tab: Tab,
+) -> (Vec<Item>, kind::Tally) {
+    let candidates = store
+        .search(needle, candidate_window(limit))
+        .unwrap_or_default();
+    let mut tally = kind::Tally::default();
+    for item in &candidates {
+        tally.add(item.category(), item.pinned);
+    }
+    let items: Vec<Item> = candidates
+        .into_iter()
+        .filter(|item| tab.shows(item.category(), item.pinned))
+        .take(limit.max(1) as usize)
+        .collect();
+    (items, tally)
+}
+
+/// How many entries a rebuild reads before it filters and truncates.
+///
+/// A tab that shows one kind of entry needs to look past the first screenful to
+/// find its own: with `panel_limit` rows the Images tab would be empty whenever
+/// the newest 300 copies happened to be text. The window is the same number the
+/// badges are counted over, so what a tab shows and what it claims to hold are
+/// the same measurement.
+fn candidate_window(limit: i64) -> i64 {
+    limit.clamp(REBUILD_WINDOW, 4000)
+}
+
 fn rebuild(ui: &Rc<Ui>, query: &str) {
     while let Some(child) = ui.list.first_child() {
         ui.list.remove(&child);
     }
     ui.textures.borrow_mut().clear();
 
-    let limit = ui.store.config().panel_limit;
-    // `search` with an empty needle is the plain history, so the panel never has
-    // to decide between two code paths: one call behaves like the other.
-    let items = ui.store.search(query, limit).unwrap_or_default();
-    let mut pictures = Vec::new();
+    let config = ui.store.config();
+    let limit = config.panel_limit;
+    let tab = ui.tab.get();
 
-    if items.is_empty() {
-        let message = if query.trim().is_empty() {
-            t("Clipboard history is empty")
-        } else {
-            t("No matches")
-        };
-        let label = gtk::Label::new(Some(message));
-        label.add_css_class("clipnest-empty");
-        let row = gtk::ListBoxRow::new();
-        row.set_selectable(false);
-        row.set_activatable(false);
-        row.set_child(Some(&label));
-        ui.list.append(&row);
+    // The same call the CLI makes for `--tab`, so the two answer alike.
+    let (mut items, tally) = browse(&ui.store, query, limit, tab);
+    update_tabs(ui, &tally, &config);
+
+    // Snippets are the texts a user keeps on hand, so they sit above everything
+    // else - but only in the plain view: a tab that filters by kind is a question
+    // about the history, and a search is a question about content.
+    let snippets = if query.trim().is_empty() && matches!(tab, Tab::All | Tab::Pinned) {
+        ui.store.snippets().unwrap_or_default()
     } else {
-        for item in &items {
-            let (row, picture) = build_row(ui, item, query);
+        Vec::new()
+    };
+    // Snippets count against the same budget as the entries below them, so the
+    // panel does not grow past `panel_limit` rows - but never below one entry.
+    items.truncate((limit - snippets.len() as i64).max(1) as usize);
+
+    let mut slices: Vec<Slice> = Vec::new();
+    let mut pictures: Vec<Option<gtk::Picture>> = Vec::new();
+    let mut masked_rows: Vec<Option<Masked>> = Vec::new();
+
+    if !snippets.is_empty() {
+        append_heading(ui, t("Snippets"));
+        slices.push(Slice::Heading);
+        pictures.push(None);
+        masked_rows.push(None);
+        for (index, snippet) in snippets.iter().enumerate() {
+            let (row, parts) = build_snippet_row(ui, snippet);
             ui.list.append(&row);
-            pictures.push(picture);
+            slices.push(Slice::Snippet(index));
+            pictures.push(parts.picture);
+            masked_rows.push(parts.masked);
         }
     }
 
-    *ui.items.borrow_mut() = items;
-    *ui.pictures.borrow_mut() = pictures;
-
-    if let Some(row) = ui.list.row_at_index(0) {
-        ui.list.select_row(Some(&row));
+    // The history is drawn pinned-first, so the heading is where the pinning
+    // stops - which is also the only place a reader needs one.
+    let mut pinned_heading = false;
+    for (index, item) in items.iter().enumerate() {
+        if item.pinned && !pinned_heading && tab != Tab::Pinned {
+            append_heading(ui, t("Pinned"));
+            slices.push(Slice::Heading);
+            pictures.push(None);
+            masked_rows.push(None);
+            pinned_heading = true;
+        }
+        let (row, parts) = build_row(ui, item, query, config.mask_secrets);
+        ui.list.append(&row);
+        slices.push(Slice::Item(index));
+        pictures.push(parts.picture);
+        masked_rows.push(parts.masked);
     }
+
+    if slices.is_empty() {
+        append_empty(ui, query, tab);
+    }
+
+    *ui.items.borrow_mut() = items;
+    *ui.snippets.borrow_mut() = snippets;
+    *ui.slices.borrow_mut() = slices;
+    *ui.pictures.borrow_mut() = pictures;
+    *ui.masked.borrow_mut() = masked_rows;
+
+    set_footer(&ui.footer, &tally, tab, query);
+
+    // The first row that stands for something, which is where a keyboard user
+    // expects to be looking when the panel opens.
+    if let Some(position) = first_selectable(ui) {
+        select_pos(ui, position);
+    }
+    apply_masking(ui);
     paint_visible_images(ui);
 }
 
-fn build_row(ui: &Rc<Ui>, item: &Item, query: &str) -> (gtk::ListBoxRow, Option<gtk::Picture>) {
+/// Shows a credential's text only while its row is the selected one.
+///
+/// This is the whole point of `mask_secrets`: a password sitting in a list on a
+/// screen someone else can see is a password given away, and the entry is still
+/// one click from being copied. The row that is selected shows its real text,
+/// because selecting it is the deliberate act.
+fn apply_masking(ui: &Rc<Ui>) {
+    let selected = selected_pos(ui);
+    let masked = ui.masked.borrow();
+    for (position, row) in masked.iter().enumerate() {
+        let Some(row) = row else { continue };
+        let reveal = selected == Some(position);
+        let wanted = if reveal { &row.shown } else { &row.hidden };
+        if row.label.text() != wanted.as_str() {
+            row.label.set_markup(wanted);
+        }
+    }
+}
+
+/// A credential row's two renderings, and the label they are written into.
+struct Masked {
+    label: gtk::Label,
+    /// What the entry really says, highlighted by the search.
+    shown: String,
+    /// The same line with every letter replaced by a dot.
+    hidden: String,
+}
+
+/// What a built row hands back to the code that keeps rows in step with what
+/// they stand for.
+#[derive(Default)]
+struct RowParts {
+    picture: Option<gtk::Picture>,
+    masked: Option<Masked>,
+}
+
+/// The position of the first row that stands for an entry.
+fn first_selectable(ui: &Rc<Ui>) -> Option<usize> {
+    (0..ui.slices.borrow().len()).find(|position| is_selectable(ui, *position))
+}
+
+/// Rewrites the tab badges, and shows or hides the Passwords tab.
+fn update_tabs(ui: &Rc<Ui>, tally: &kind::Tally, config: &crate::config::Config) {
+    for (tab, button, count) in &ui.tabs {
+        let number = tally.get(*tab);
+        count.set_text(&number.to_string());
+        // The one tab that can be switched off, because it is the one that
+        // gathers credentials together. Off means gone, not empty.
+        if *tab == Tab::Secrets {
+            button.set_visible(config.passwords_tab);
+            button.set_sensitive(config.passwords_tab && number > 0);
+        }
+    }
+}
+
+/// The line under the list: how many entries are in it, and which ones.
+fn set_footer(footer: &gtk::Label, tally: &kind::Tally, tab: Tab, query: &str) {
+    let mut parts = vec![format!(
+        "{} {}",
+        tally.get(tab),
+        if tally.get(tab) == 1 {
+            t("entry")
+        } else {
+            t("entries")
+        }
+    )];
+    if tally.pinned > 0 {
+        parts.push(format!("{} {}", tally.pinned, t("pinned")));
+    }
+    if tally.images > 0 {
+        parts.push(format!("{} {}", tally.images, t("images")));
+    }
+    if !query.trim().is_empty() {
+        parts.push(t("matching your search").to_string());
+    }
+    footer.set_text(&parts.join("  \u{00b7}  "));
+}
+
+/// A heading row. Not selectable: it is a label, not an entry.
+fn append_heading(ui: &Rc<Ui>, text: &str) {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("clipnest-heading");
+    label.set_xalign(0.0);
     let row = gtk::ListBoxRow::new();
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    content.set_margin_top(7);
-    content.set_margin_bottom(7);
-    content.set_margin_start(10);
-    content.set_margin_end(10);
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.set_child(Some(&label));
+    ui.list.append(&row);
+}
+
+/// What an empty list says: three different things, three different answers.
+///
+/// "Nothing here" is only true for one of them, and the useful part of the
+/// message is the way out of it.
+fn append_empty(ui: &Rc<Ui>, query: &str, tab: Tab) {
+    let (title, body) = if !query.trim().is_empty() {
+        (
+            t("No matches"),
+            t("Try fewer letters: the search also matches a near miss, and Persian and Arabic spellings are treated as one"),
+        )
+    } else if !ui.store.config().skip_apps.is_empty() {
+        (
+            t("Nothing is in this tab"),
+            t("Copies from the applications you listed as private are never recorded"),
+        )
+    } else if tab == Tab::All {
+        (
+            t("Clipboard history is empty"),
+            t("Copy something and it appears here. Press the shortcut again to open this list"),
+        )
+    } else {
+        (
+            t("Nothing is in this tab"),
+            t("The other tabs may still have entries"),
+        )
+    };
+
+    let empty = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    empty.add_css_class("clipnest-empty");
+    let heading = gtk::Label::new(Some(title));
+    heading.add_css_class("clipnest-empty-title");
+    let message = gtk::Label::new(Some(body));
+    message.add_css_class("clipnest-empty-body");
+    message.set_wrap(true);
+    message.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    message.set_lines(3);
+    message.set_justify(gtk::Justification::Center);
+    empty.append(&heading);
+    empty.append(&message);
+
+    let row = gtk::ListBoxRow::new();
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.set_child(Some(&empty));
+    ui.list.append(&row);
+}
+
+/// The little icon that says what an entry is.
+fn kind_icon(category: Category) -> gtk::Image {
+    let image = gtk::Image::from_icon_name(category.icon());
+    image.add_css_class("clipnest-kind");
+    image.set_valign(gtk::Align::Center);
+    image.set_tooltip_text(Some(t(category_tooltip(category))));
+    image
+}
+
+/// The word for a kind, which is both the tooltip and the translation key.
+fn category_tooltip(category: Category) -> &'static str {
+    match category {
+        Category::Text => "text",
+        Category::Image => "image",
+        Category::Email => "email address",
+        Category::Link => "link",
+        Category::Secret => "password or token",
+    }
+}
+
+/// One saved snippet, drawn like an entry but marked as one.
+fn build_snippet_row(ui: &Rc<Ui>, snippet: &Snippet) -> (gtk::ListBoxRow, RowParts) {
+    let row = gtk::ListBoxRow::new();
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_margin_start(8);
+    content.set_margin_end(8);
+
+    let icon = gtk::Image::from_icon_name("starred-symbolic");
+    icon.add_css_class("clipnest-kind");
+    icon.set_valign(gtk::Align::Center);
+    icon.set_tooltip_text(Some(t("saved snippet")));
+    content.append(&icon);
+
+    let label = gtk::Label::new(None);
+    label.set_markup(&search::markup(&snippet.preview(), &[]));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    content.append(&label);
+
+    let name = gtk::Label::new(Some(&snippet.label));
+    name.add_css_class("clipnest-meta");
+    content.append(&name);
+
+    // The position is read from the row itself when the menu is opened, because
+    // the list is rebuilt while it is up: an index remembered now would be the
+    // wrong row by the time a click arrives.
+    let click = gtk::GestureClick::new();
+    click.set_button(3);
+    {
+        let ui = ui.clone();
+        let weak = row.downgrade();
+        click.connect_pressed(move |gesture, _, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(row) = weak.upgrade() {
+                open_menu(&ui, row.index() as usize, x, y);
+            }
+        });
+    }
+    row.add_controller(click);
+    row.set_tooltip_text(Some(t(
+        "A saved snippet: picking it copies it without touching the history",
+    )));
+    row.set_child(Some(&content));
+    (row, RowParts::default())
+}
+
+fn build_row(
+    ui: &Rc<Ui>,
+    item: &Item,
+    query: &str,
+    mask_secrets: bool,
+) -> (gtk::ListBoxRow, RowParts) {
+    let row = gtk::ListBoxRow::new();
+    let category = item.category();
+    if item.pinned {
+        row.add_css_class("pinned");
+    }
+
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_margin_start(8);
+    content.set_margin_end(8);
+
+    content.append(&kind_icon(category));
 
     let mut picture = None;
     if item.is_image() {
@@ -1438,13 +2494,15 @@ fn build_row(ui: &Rc<Ui>, item: &Item, query: &str) -> (gtk::ListBoxRow, Option<
         thumb.add_css_class("clipnest-thumb");
         content.append(&thumb);
         picture = Some(thumb);
+    }
 
+    // The main line. For an image there is no text to look at, so the line says
+    // what the picture *is* - dimensions and weight - which is the only thing
+    // that tells two screenshots apart before opening one.
+    let (title_markup, masked_markup) = if item.is_image() {
         let format = item.mime.as_deref().map(mime_label).unwrap_or(t("image"));
-        let meta = gtk::Label::new(Some(&format!("{}  \u{00b7}  {format}", item.preview())));
-        meta.set_xalign(0.0);
-        meta.set_hexpand(true);
-        meta.add_css_class("clipnest-meta");
-        content.append(&meta);
+        let line = format!("{format}  {}x{}", item.width, item.height);
+        (search::markup(&line, &[]), String::new())
     } else {
         // What matched is shown in bold, so a fuzzy result does not look like a
         // wrong one: the panel is honest about *why* an entry is in the list.
@@ -1456,22 +2514,55 @@ fn build_row(ui: &Rc<Ui>, item: &Item, query: &str) -> (gtk::ListBoxRow, Option<
         // past the visible part simply shows no bold, which is true.
         let display = item.preview();
         let marked = search::markup(&display, &search::highlight_ranges(&display, query));
-        let label = gtk::Label::new(None);
-        label.set_markup(&marked);
-        label.set_xalign(0.0);
-        label.set_hexpand(true);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_lines(2);
-        label.set_wrap(true);
-        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        content.append(&label);
+        let hidden = search::markup(&kind::mask(&display), &[]);
+        (marked, hidden)
+    };
+    let masked = mask_secrets && category.is_secret();
+
+    let label = gtk::Label::new(None);
+    label.set_markup(if masked {
+        &masked_markup
+    } else {
+        &title_markup
+    });
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_lines(2);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.add_css_class("clipnest-title");
+    if masked {
+        label.add_css_class("clipnest-secret");
+    }
+    content.append(&label);
+
+    if !item.is_image() && item.uses > 1 {
+        // Identical copies fold into one row, so the count is the only trace of
+        // the second one - and a row that says "x4" is a different thing from a
+        // row that says nothing.
+        let count = gtk::Label::new(Some(&format!("\u{00d7}{}", item.uses)));
+        count.add_css_class("clipnest-count");
+        count.set_valign(gtk::Align::Center);
+        count.set_tooltip_text(Some(&format!("{} {}", item.uses, t("copies"))));
+        content.append(&count);
+    }
+
+    if item.is_image() {
+        let meta = gtk::Label::new(Some(&human_bytes(item.bytes)));
+        meta.add_css_class("clipnest-meta");
+        meta.set_valign(gtk::Align::Center);
+        content.append(&meta);
     }
 
     let time = gtk::Label::new(Some(&relative_time(item.last_used_at)));
     time.add_css_class("clipnest-time");
+    time.set_valign(gtk::Align::Center);
     content.append(&time);
 
     let pin = gtk::Button::new();
+    // The same icon either way: whether it is set is said by the colour and the
+    // tooltip, and a second glyph would only be a second thing to learn.
     pin.set_icon_name("view-pin-symbolic");
     pin.add_css_class("flat");
     pin.add_css_class("clipnest-pin");
@@ -1489,28 +2580,50 @@ fn build_row(ui: &Rc<Ui>, item: &Item, query: &str) -> (gtk::ListBoxRow, Option<
     }
     content.append(&pin);
 
-    // Right click: copy, pin or delete this row.
+    // Right click: copy, copy as plain text, preview, pin or delete. The row is
+    // asked for its own position at click time: the list can be rebuilt while a
+    // menu is open, and a remembered index would then point at a different row.
     let click = gtk::GestureClick::new();
     click.set_button(3);
     {
         let ui = ui.clone();
-        let id = item.id;
+        let weak = row.downgrade();
         click.connect_pressed(move |gesture, _, x, y| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            open_menu(&ui, id, x, y);
+            if let Some(row) = weak.upgrade() {
+                open_menu(&ui, row.index() as usize, x, y);
+            }
         });
     }
     row.add_controller(click);
 
-    row.set_tooltip_text(Some(&format!(
+    let mut tooltip = format!(
         "{} {}  \u{00b7}  {} {}",
         t("copied"),
         relative_time(item.created_at),
         t("last used"),
         relative_time(item.last_used_at)
-    )));
+    );
+    if item.uses > 1 {
+        tooltip.push_str(&format!("  \u{00b7}  {} {}", item.uses, t("copies")));
+    }
+    if masked {
+        tooltip.push('\n');
+        tooltip.push_str(t("Select this row to show it"));
+    }
+    row.set_tooltip_text(Some(&tooltip));
     row.set_child(Some(&content));
-    (row, picture)
+
+    let parts = RowParts {
+        picture,
+        // Only a masked row needs the pair: everything else is drawn once.
+        masked: masked.then(|| Masked {
+            label,
+            shown: title_markup,
+            hidden: masked_markup,
+        }),
+    };
+    (row, parts)
 }
 
 /// Turns the whole application right to left when the interface is in a
@@ -1539,15 +2652,29 @@ fn mime_label(mime: &str) -> &str {
     }
 }
 
-fn open_menu(ui: &Rc<Ui>, id: i64, x: f64, y: f64) {
-    *ui.menu_target.borrow_mut() = Some(id);
-    let row = ui
-        .items
-        .borrow()
-        .iter()
-        .position(|item| item.id == id)
-        .and_then(|index| ui.list.row_at_index(index as i32));
+fn open_menu(ui: &Rc<Ui>, position: usize, x: f64, y: f64) {
+    if !is_selectable(ui, position) {
+        return;
+    }
+    *ui.menu_target.borrow_mut() = Some(position);
+    let row = ui.list.row_at_index(position as i32);
     let Some(row) = row else { return };
+    // "Preview" and "Pin" only mean something for one kind of row, so they are
+    // greyed out rather than hidden: a menu whose items move around is worse than
+    // one item that cannot be used yet.
+    let is_image = match ui.slices.borrow().get(position).copied() {
+        Some(Slice::Item(index)) => ui
+            .items
+            .borrow()
+            .get(index)
+            .is_some_and(|item| item.is_image()),
+        _ => false,
+    };
+    for name in ["preview", "pin", "delete", "plain"] {
+        if let Some(action) = ui_popover_action(ui, name) {
+            action.set_enabled(if name == "preview" { is_image } else { true });
+        }
+    }
 
     ui.list.select_row(Some(&row));
     if ui.popover.parent().is_some() {
@@ -1557,6 +2684,11 @@ fn open_menu(ui: &Rc<Ui>, id: i64, x: f64, y: f64) {
     ui.popover
         .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
     ui.popover.popup();
+}
+
+/// One of the window's own actions, which the context menu is built from.
+fn ui_popover_action(ui: &Rc<Ui>, name: &str) -> Option<gio::SimpleAction> {
+    ui.actions.borrow().get(name).cloned()
 }
 
 /// Decodes (and caches) the thumbnail of an image entry.
@@ -1583,13 +2715,18 @@ fn paint_visible_images(ui: &Rc<Ui>) {
     let top = adjustment.value() - VIEWPORT_MARGIN;
     let bottom = adjustment.value() + adjustment.page_size() + VIEWPORT_MARGIN;
 
+    let slices = ui.slices.borrow();
     let items = ui.items.borrow();
     let pictures = ui.pictures.borrow();
-    for (index, item) in items.iter().enumerate() {
-        let Some(picture) = pictures.get(index).and_then(Option::as_ref) else {
+    for (position, slice) in slices.iter().enumerate() {
+        let Slice::Item(index) = slice else { continue };
+        let Some(item) = items.get(*index) else {
             continue;
         };
-        let Some(row) = ui.list.row_at_index(index as i32) else {
+        let Some(picture) = pictures.get(position).and_then(Option::as_ref) else {
+            continue;
+        };
+        let Some(row) = ui.list.row_at_index(position as i32) else {
             continue;
         };
         let visible = match row.compute_bounds(&ui.list) {
@@ -1625,6 +2762,77 @@ fn relative_time(then_ms: i64) -> String {
     }
 }
 
+/// Where a fade is, as `(opacity, how far the card has to slide)`.
+///
+/// Split out of the animation so the curve can be tested without a display: an
+/// easing that overshoots or reverses is a visible glitch, and the only way to
+/// keep it from coming back is to have a test say what it should be.
+fn frame(progress: f64) -> (f64, i32) {
+    let clamped = progress.clamp(0.0, 1.0);
+    // Ease-out cubic: quick to appear, settling at the end. A linear fade reads
+    // as slower than it is at the same duration.
+    let eased = 1.0 - (1.0 - clamped).powi(3);
+    (eased, ((1.0 - eased) * SLIDE_PX as f64).round() as i32)
+}
+
+/// Frames in one fade, and how long each lasts. About 130 ms in total: long
+/// enough to be seen, short enough not to be waited for.
+const FRAMES: u32 = 8;
+const FRAME_MS: u64 = 16;
+/// How far the card slides while it fades in.
+const SLIDE_PX: i32 = 12;
+
+/// Fades the panel in or out, sliding the card a little with it.
+///
+/// The window is the thing that fades and the card inside it moves: a Wayland
+/// client cannot place its own toplevel, so a slide of the window itself is not
+/// something to ask for - and a window with a transparent background and a
+/// rounded card in it slides perfectly well from the inside.
+fn animate(ui: &Rc<Ui>, opening: bool) {
+    let token = ui.animation.get() + 1;
+    ui.animation.set(token);
+
+    ui.window.set_opacity(if opening { 0.0 } else { 1.0 });
+    let weak = Rc::downgrade(ui);
+    let mut step = 0u32;
+    glib::timeout_add_local(Duration::from_millis(FRAME_MS), move || {
+        let Some(ui) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        // A newer animation owns the window now; this one stops silently rather
+        // than fighting it for the opacity.
+        if ui.animation.get() != token {
+            return glib::ControlFlow::Break;
+        }
+        step += 1;
+        let progress = step as f64 / FRAMES as f64;
+        let (opacity, offset) = frame(if opening { progress } else { 1.0 - progress });
+        ui.window.set_opacity(opacity);
+        ui.panel.set_margin_top(offset);
+        if step >= FRAMES {
+            ui.window.set_opacity(1.0);
+            ui.panel.set_margin_top(0);
+            if !opening {
+                ui.window.set_visible(false);
+            }
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// Closes the panel, fading it out first.
+///
+/// Every path that used to hide the window goes through here - Escape, the
+/// shortcut, clicking away - so the closing animation cannot be forgotten in one
+/// of them, which is exactly what a half-animated panel looks like.
+fn hide_panel(ui: &Rc<Ui>) {
+    if !ui.window.is_visible() {
+        return;
+    }
+    animate(ui, false);
+}
+
 pub fn human_bytes(bytes: i64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
@@ -1651,6 +2859,14 @@ fn show(ui: &Rc<Ui>, token: &str) {
         refresh(ui);
     }
     ui.dirty.set(false);
+    // Opening on the tab the settings file asks for, and on the tab that still
+    // exists: the Passwords tab can be switched off between two openings.
+    let wanted = ui.store.config().default_tab;
+    if wanted != ui.tab.get() {
+        select_tab(ui, wanted);
+        refresh(ui);
+    }
+    animate(ui, true);
     // `realize` exists on both WidgetExt and NativeExt, so spell it out.
     gtk::prelude::WidgetExt::realize(&ui.window);
     if let Some(surface) = ui.window.surface() {
@@ -1702,6 +2918,430 @@ mod tests {
         cache.clear();
         assert_eq!(cache.bytes, 0);
         assert!(cache.get(1).is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // The palette
+    // ------------------------------------------------------------------
+
+    /// A colour as its three channels, from the `#rrggbb` in the palette.
+    fn rgb(hex: &str) -> (f64, f64, f64) {
+        let value = hex.trim_start_matches('#');
+        assert_eq!(value.len(), 6, "'{hex}' is not a #rrggbb colour");
+        let channel = |from: usize| {
+            u8::from_str_radix(&value[from..from + 2], 16).expect("a hex channel") as f64 / 255.0
+        };
+        (channel(0), channel(2), channel(4))
+    }
+
+    /// Relative luminance, as WCAG defines it.
+    fn luminance(hex: &str) -> f64 {
+        let (r, g, b) = rgb(hex);
+        let linear = |channel: f64| {
+            if channel <= 0.03928 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    /// The contrast ratio between two colours: 1.0 is invisible, 21.0 is black
+    /// on white.
+    fn contrast(one: &str, other: &str) -> f64 {
+        let (a, b) = (luminance(one), luminance(other));
+        let (lighter, darker) = if a > b { (a, b) } else { (b, a) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn every_part_of_the_panel_is_readable_in_both_themes() {
+        // The palette is written by hand, so it is measured rather than admired:
+        // text at 4.5:1 and everything else at 3:1 is the WCAG floor for body
+        // text and for large text and icons.
+        for (name, palette) in [("light", &LIGHT), ("dark", &DARK)] {
+            let pairs = [
+                ("body text", palette.on_surface, palette.surface, 4.5),
+                ("dim text", palette.dim, palette.surface, 4.5),
+                ("selected text", palette.on_selected, palette.selected, 4.5),
+                ("text on the accent", palette.on_accent, palette.accent, 4.5),
+                // An icon on a surface is a graphical object, not text.
+                ("the accent", palette.accent, palette.surface, 3.0),
+                ("a credential", palette.secret, palette.surface, 3.0),
+                (
+                    "a pinned row's text",
+                    palette.on_surface,
+                    palette.pinned,
+                    4.5,
+                ),
+                (
+                    "a hovered row's text",
+                    palette.on_surface,
+                    palette.hover,
+                    4.5,
+                ),
+            ];
+            for (what, foreground, background, floor) in pairs {
+                let ratio = contrast(foreground, background);
+                assert!(
+                    ratio >= floor,
+                    "{name}: {what} is {ratio:.2}:1 ({foreground} on {background}), which is below {floor}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_stylesheet_only_uses_colours_that_are_defined() {
+        // GTK falls back to `currentColor` for an undefined `@name`, which is a
+        // readably wrong colour in one theme and an invisible one in the other -
+        // and nothing warns. This is the check that a rename cannot slip through.
+        let light = css(false);
+        let dark = css(true);
+        let defined = |sheet: &str| -> Vec<String> {
+            sheet
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("@define-color "))
+                .filter_map(|rest| rest.split_whitespace().next())
+                .map(str::to_string)
+                .collect()
+        };
+        let light_names = defined(&light);
+        let dark_names = defined(&dark);
+        assert_eq!(
+            light_names, dark_names,
+            "the two themes must define the same names"
+        );
+        assert!(!light_names.is_empty());
+
+        for sheet in [&light, &dark] {
+            for name in used_colours(sheet) {
+                assert!(
+                    light_names.contains(&name),
+                    "@{name} is used by the stylesheet but never defined"
+                );
+            }
+        }
+        // And every colour in the palette really is in the sheet: a theme that
+        // quietly dropped one would be a theme with a fallback colour in it.
+        for palette in [&LIGHT, &DARK] {
+            for colour in [
+                palette.surface,
+                palette.on_surface,
+                palette.dim,
+                palette.accent,
+                palette.on_accent,
+                palette.hover,
+                palette.selected,
+                palette.on_selected,
+                palette.pinned,
+                palette.secret,
+                palette.border,
+            ] {
+                assert!(light.contains(colour) || dark.contains(colour), "{colour}");
+            }
+        }
+    }
+
+    /// Every `@clipnest_…` name the stylesheet refers to, sorted and without
+    /// duplicates.
+    fn used_colours(sheet: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for (index, _) in sheet.match_indices("@clipnest_") {
+            let rest = &sheet[index + 1..];
+            let name: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    // ------------------------------------------------------------------
+    // The animation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_fade_only_ever_moves_forward() {
+        let (start_opacity, start_offset) = frame(0.0);
+        assert_eq!(start_opacity, 0.0, "a fade starts invisible");
+        assert_eq!(start_offset, SLIDE_PX, "and low, so it rises into place");
+        let (end_opacity, end_offset) = frame(1.0);
+        assert_eq!(end_opacity, 1.0, "and ends fully drawn");
+        assert_eq!(end_offset, 0, "exactly where it belongs");
+
+        // Monotonic in both directions, which is what "eased" has to mean: an
+        // opacity that dips, or a card that moves back down, is a visible flicker.
+        let mut previous = frame(0.0);
+        for step in 1..=FRAMES {
+            let current = frame(step as f64 / FRAMES as f64);
+            assert!(
+                current.0 >= previous.0,
+                "opacity went backwards at step {step}"
+            );
+            assert!(
+                current.1 <= previous.1,
+                "the card moved the wrong way at step {step}"
+            );
+            previous = current;
+        }
+        // Ease-out, not linear: more than half the fade is done halfway through.
+        assert!(frame(0.5).0 > 0.5);
+        // Values outside the range are clamped rather than extrapolated - a
+        // negative opacity is an error in GTK, not a very faint panel.
+        assert_eq!(frame(-1.0), frame(0.0));
+        assert_eq!(frame(2.0), frame(1.0));
+    }
+
+    #[test]
+    fn a_rebuild_reads_enough_rows_for_the_tabs_to_mean_something() {
+        // A tab that shows one kind of entry has to look past the first page, or
+        // "Images" is empty whenever the newest copies happen to be text.
+        assert_eq!(candidate_window(50), REBUILD_WINDOW);
+        assert_eq!(candidate_window(REBUILD_WINDOW), REBUILD_WINDOW);
+        assert_eq!(candidate_window(1000), 1000);
+        // And it is bounded, because "read the whole history on every keystroke"
+        // is not a feature.
+        assert_eq!(candidate_window(100_000), 4000);
+        for limit in [1, 20, 300, 500, 4000] {
+            assert!(candidate_window(limit) >= limit.min(4000));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The wire protocol
+    // ------------------------------------------------------------------
+
+    /// The reply type the interface below promises for a method, written as a
+    /// type string, e.g. `(a(ussuub))`.
+    ///
+    /// Read out of `IFACE_XML` rather than written down a second time here, so
+    /// this test fails if the *interface* changes without the code following.
+    fn promised_reply_type(method: &str) -> String {
+        let opening = format!("<method name=\"{method}\">");
+        let start = IFACE_XML
+            .find(&opening)
+            .unwrap_or_else(|| panic!("{method} is not in the interface"));
+        let body = &IFACE_XML[start + opening.len()..];
+        let body = &body[..body.find("</method>").expect("a method body")];
+        let mut types: Vec<String> = Vec::new();
+        for (index, _) in body.match_indices("direction=\"out\"") {
+            let head = &body[..index];
+            let at = head.rfind("type=\"").expect("a type before direction") + 6;
+            let rest = &head[at..];
+            types.push(rest[..rest.find('"').expect("a closing quote")].to_string());
+        }
+        format!("({})", types.join(""))
+    }
+
+    #[test]
+    fn a_single_out_argument_is_replied_in_a_one_element_tuple() {
+        // The types here are the ones the handlers actually hand to
+        // `return_value`, so a method that grows an out argument without the
+        // reply following shows up right here.
+        assert_eq!(one(rows_of(&[])).type_().as_str(), "(a(ussuub))");
+        assert_eq!(
+            one(Vec::<(String, String)>::new()).type_().as_str(),
+            "(a(ss))"
+        );
+        assert_eq!(one(String::new()).type_().as_str(), "(s)");
+        assert_eq!(one(0u64).type_().as_str(), "(t)");
+
+        // …and each of those is what the interface promises.
+        for method in ["List", "Search", "Browse"] {
+            assert_eq!(
+                one(rows_of(&[])).type_().as_str(),
+                promised_reply_type(method)
+            );
+        }
+        for method in ["Config", "Categories"] {
+            assert_eq!(
+                one(Vec::<(String, String)>::new()).type_().as_str(),
+                promised_reply_type(method)
+            );
+        }
+        for method in ["Paste", "PreparePaste"] {
+            assert_eq!(
+                one(String::new()).type_().as_str(),
+                promised_reply_type(method)
+            );
+        }
+        for method in ["Delete", "Vacuum"] {
+            assert_eq!(one(0u64).type_().as_str(), promised_reply_type(method));
+        }
+    }
+
+    #[test]
+    fn an_unwrapped_reply_is_the_bug_this_guards_against() {
+        // Exactly what 0.10.0 shipped for `Browse`: the value without the tuple.
+        // glib rejects it with a critical, the caller times out, and a command
+        // that wraps - `list` without `--tab` - goes on looking healthy.
+        let bare = rows_of(&[]).to_variant();
+        assert_eq!(bare.type_().as_str(), "a(ussuub)");
+        assert_ne!(bare.type_().as_str(), promised_reply_type("Browse"));
+        assert!(bare.type_().as_str() != promised_reply_type("List"));
+    }
+
+    #[test]
+    fn no_reply_hands_glib_a_bare_variant() {
+        // The failure this guards cannot be seen by the compiler and does not
+        // show up where the mistake is: glib logs a critical and the caller
+        // times out. So the rule is checked against the source itself - every
+        // reply is either a tuple `&(…)` or one value through `one(…)`.
+        //
+        // The needle is assembled rather than written out, because written out
+        // it would also match this test and the test would fail on itself.
+        let needle = concat!("return_value", "(Some(&");
+        let source: String = include_str!("app.rs")
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        // The one handler whose reply is a bare variable: `GetItem` answers six
+        // separate out arguments, so its reply really is a tuple - the type is
+        // checked in `a_reply_with_several_arguments_is_one_tuple_of_all_of_them`
+        // rather than guessed at here. Exactly one is allowed, so a second one
+        // cannot quietly join it.
+        let allowed_bare = "reply.to_variant()";
+        let mut replies = 0;
+        let mut allowed = 0;
+        for (index, _) in source.match_indices(needle) {
+            let rest = &source[index + needle.len()..];
+            if rest.starts_with('(') || rest.starts_with("one(") {
+                replies += 1;
+                continue;
+            }
+            if rest.starts_with(allowed_bare) {
+                allowed += 1;
+                continue;
+            }
+            panic!(
+                "a reply that is not a tuple, so the caller would time out: {}",
+                &source[index..(index + 80).min(source.len())]
+            );
+        }
+        assert_eq!(allowed, 1, "the documented bare reply moved");
+        // And if the handlers are ever renamed this test should be revisited
+        // rather than quietly passing on nothing.
+        assert!(replies > 10, "only {replies} replies were found to check");
+    }
+
+    #[test]
+    fn a_reply_with_several_arguments_is_one_tuple_of_all_of_them() {
+        // The other half of the rule: two out arguments are still one tuple, so
+        // a method that *lost* an argument would be caught too.
+        let settings: Vec<(String, String)> = Vec::new();
+        let notes: Vec<String> = Vec::new();
+        assert_eq!(
+            (settings, notes).to_variant().type_().as_str(),
+            promised_reply_type("Reload")
+        );
+        assert_eq!(
+            (0u64, 0u64).to_variant().type_().as_str(),
+            promised_reply_type("DiskUsage")
+        );
+        assert_eq!(
+            (true, String::new()).to_variant().type_().as_str(),
+            promised_reply_type("PushText")
+        );
+        assert_eq!(
+            (String::new(), String::new(), String::new())
+                .to_variant()
+                .type_()
+                .as_str(),
+            promised_reply_type("PasteStatus")
+        );
+        assert_eq!(
+            (
+                String::new(),
+                String::new(),
+                0u32,
+                0u32,
+                String::new(),
+                String::new(),
+            )
+                .to_variant()
+                .type_()
+                .as_str(),
+            promised_reply_type("GetItem")
+        );
+    }
+
+    #[test]
+    fn a_skipped_application_is_its_own_reason_on_the_wire() {
+        // The privacy list is only useful if the daemon can say *why* a copy was
+        // dropped. `skipped-app` is what travels to the extension and what
+        // `clipnest stats` prints, so it has to be there, and every reason has
+        // to have a name of its own - a second variant quietly reusing one would
+        // make two different refusals read the same in the report.
+        let names: Vec<&str> = Refusal::ALL.iter().map(|reason| reason.as_str()).collect();
+        assert!(names.contains(&"skipped-app"), "{names:?}");
+        assert!(names.iter().all(|name| !name.is_empty()), "{names:?}");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "two reasons share a name: {names:?}"
+        );
+
+        // The calls that carry it really do carry it: the skip list is matched
+        // against the application name, and it only arrives if the interface
+        // declares it. Each is its older twin plus one `s` argument, which is
+        // what keeps an extension from a previous build working unchanged.
+        let arguments = |method: &str| -> Vec<String> {
+            let opening = format!("<method name=\"{method}\">");
+            let start = IFACE_XML
+                .find(&opening)
+                .unwrap_or_else(|| panic!("{method} is not in the interface"));
+            let body = &IFACE_XML[start + opening.len()..];
+            let body = &body[..body.find("</method>").expect("a method body")];
+            // Only the `direction="in"` arguments: the reply arguments have
+            // names too, and `reason` is not the application.
+            body.match_indices("direction=\"in\"")
+                .map(|(index, _)| {
+                    let head = &body[..index];
+                    let at = head.rfind("name=\"").expect("a name before the direction") + 6;
+                    let rest = &head[at..];
+                    rest[..rest.find('"').expect("a closing quote")].to_string()
+                })
+                .collect()
+        };
+        for (with_app, without) in [("PushTextFrom", "PushText"), ("PushImageFrom", "PushImage")] {
+            let mut newer = arguments(with_app);
+            let older = arguments(without);
+            assert_eq!(
+                newer.pop().as_deref(),
+                Some("application"),
+                "{with_app} must end in the application name, as {without} does not"
+            );
+            assert_eq!(newer, older, "{with_app} is {without} plus one argument");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_counted_once_and_reported_by_name() {
+        let refusals = Refusals::default();
+        assert_eq!(refusals.total(), 0);
+        assert!(refusals.breakdown().is_empty());
+        // The first of each kind is worth a journal line, and only the first:
+        // a screenshot copied over and over must not become a wall of text.
+        assert!(refusals.record(Refusal::SkippedApp));
+        assert!(!refusals.record(Refusal::SkippedApp));
+        assert!(refusals.record(Refusal::TextTooBig));
+        assert_eq!(refusals.total(), 3);
+        // Zeroes are left out, and the order is the order of `Refusal::ALL`.
+        assert_eq!(
+            refusals.breakdown(),
+            vec![
+                ("text-too-big".to_string(), "1".to_string()),
+                ("skipped-app".to_string(), "2".to_string()),
+            ]
+        );
     }
 
     #[test]

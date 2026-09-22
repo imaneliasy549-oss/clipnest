@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod i18n;
 mod install;
+mod kind;
 mod paste;
 mod search;
 mod settings;
@@ -25,6 +26,10 @@ commands:
   toggle             show or hide the clipboard panel
   list               print the recent history
   search <query>     print the history entries containing a query
+  snippet add <text> save a text that stays on top of the panel
+  snippet list       print the saved snippets
+  snippet show <id>  print one snippet in full
+  snippet remove <n> remove one saved snippet
   get <id>           print one entry (text, or an image with --out)
   pick <n>           copy the n-th newest entry back to the clipboard
   paste <n>          copy the n-th newest entry and paste it where you are
@@ -51,6 +56,9 @@ commands:
 options:
   --limit N          how many entries to list (default 50; export: all)
   --search QUERY     list only the entries containing QUERY
+  --tab NAME         with list/search: all, pinned, text, images, emails,
+                     secrets or links (the tabs the panel has)
+  --label TEXT       a name for 'snippet add'
   --json             machine readable output for list
   --out FILE         write a fetched entry to FILE
   --raw              stream a fetched image to stdout
@@ -99,6 +107,7 @@ fn main() -> ExitCode {
             println!("{}", reply.child_value(0).str().unwrap_or("unknown"));
             ExitCode::SUCCESS
         }
+        "snippet" => snippet_command(&args),
         "stats" => stats(),
         "config" => print_config(),
         "reload" => reload(),
@@ -131,6 +140,25 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // The tab is optional on purpose: without one this is the same call
+            // it always was, which is what keeps an older daemon working.
+            let tab = match args.value("--tab") {
+                Some(name) => match kind::Tab::parse(name) {
+                    Some(tab) => Some(tab),
+                    None => {
+                        eprintln!(
+                            "clipnest: '{name}' is not a tab ({}), or leave --tab out",
+                            kind::Tab::ALL
+                                .iter()
+                                .map(|tab| tab.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let json = args.has("--json");
             let wanted = if command == "search" {
                 // `clipnest search hello world` looks for the whole phrase, not
@@ -144,6 +172,9 @@ fn main() -> ExitCode {
                 args.value("--search").unwrap_or("").to_string()
             };
             let needle = wanted.as_str();
+            if let Some(tab) = tab {
+                return list_tab(needle, limit, json, tab);
+            }
             match bus_call("Search", Some(&(needle, limit).to_variant())) {
                 Ok(reply) => {
                     print_rows(&rows_of(&reply.child_value(0)), json);
@@ -311,6 +342,11 @@ fn main() -> ExitCode {
 }
 
 /// One row of `clipnest list`, as the daemon reports it.
+///
+/// `category` is not sent by the daemon: it is worked out here from the preview
+/// the row already carries, so the JSON annotation is a function of the JSON
+/// itself - a consumer can recompute it, and nobody has to trust a second
+/// classification that happens to live on the other side of a bus.
 struct Row {
     id: u32,
     kind: String,
@@ -318,25 +354,44 @@ struct Row {
     width: u32,
     height: u32,
     pinned: bool,
+    category: &'static str,
 }
 
 impl Row {
     fn from_variant(value: &glib::Variant) -> Self {
+        let kind = value.child_value(1).str().unwrap_or("text").to_string();
+        let preview = value.child_value(2).str().unwrap_or("").to_string();
         Row {
+            category: kind::classify(kind == "image", &preview).as_str(),
             id: value.child_value(0).get().unwrap_or(0),
-            kind: value.child_value(1).str().unwrap_or("text").to_string(),
-            preview: value.child_value(2).str().unwrap_or("").to_string(),
+            kind,
+            preview,
             width: value.child_value(3).get().unwrap_or(0),
             height: value.child_value(4).get().unwrap_or(0),
             pinned: value.child_value(5).get().unwrap_or(false),
         }
     }
 
+    /// A row built from the database rather than from the bus, where the entry
+    /// itself knows what it is.
+    fn from_item(item: &db::Item) -> Self {
+        Row {
+            id: item.id as u32,
+            kind: item.kind.as_str().to_string(),
+            preview: item.preview(),
+            width: item.width,
+            height: item.height,
+            pinned: item.pinned,
+            category: item.category().as_str(),
+        }
+    }
+
     fn json(&self) -> String {
         format!(
-            "{{\"id\":{},\"kind\":\"{}\",\"preview\":\"{}\",\"width\":{},\"height\":{},\"pinned\":{}}}",
+            "{{\"id\":{},\"kind\":\"{}\",\"category\":\"{}\",\"preview\":\"{}\",\"width\":{},\"height\":{},\"pinned\":{}}}",
             self.id,
             json_escape(&self.kind),
+            self.category,
             json_escape(&self.preview),
             self.width,
             self.height,
@@ -405,19 +460,200 @@ fn list_offline(needle: &str, limit: u32, json: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let rows: Vec<Row> = items
-        .iter()
-        .map(|item| Row {
-            id: item.id as u32,
-            kind: item.kind.as_str().to_string(),
-            preview: item.preview(),
-            width: item.width,
-            height: item.height,
-            pinned: item.pinned,
-        })
-        .collect();
+    let rows: Vec<Row> = items.iter().map(Row::from_item).collect();
     print_rows(&rows, json);
     ExitCode::SUCCESS
+}
+
+/// `clipnest list --tab links` and friends.
+///
+/// The daemon answers with the very rows its panel would draw, so a tab means
+/// one thing in both places. A daemon too old to know `Browse` is not an error:
+/// the same question is answered from the database directly, with the same
+/// classifier.
+fn list_tab(needle: &str, limit: u32, json: bool, tab: kind::Tab) -> ExitCode {
+    let wanted = (needle, limit, tab.as_str()).to_variant();
+    match bus_call("Browse", Some(&wanted)) {
+        Ok(reply) => {
+            print_rows(&rows_of(&reply.child_value(0)), json);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if !err.contains("UnknownMethod") {
+                eprintln!("clipnest: daemon unavailable ({err}), reading the database directly");
+            }
+            let store = match open_store() {
+                Ok(store) => store,
+                Err(code) => return code,
+            };
+            let (items, _) = app::browse(&store, needle, limit as i64, tab);
+            let rows: Vec<Row> = items.iter().map(Row::from_item).collect();
+            print_rows(&rows, json);
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// `clipnest snippet add|list|remove`: the texts that stay on top of the panel.
+///
+/// Snippets live in the same database as the history and are read through the
+/// same file, so this works whether or not the daemon is running. When it is, it
+/// is told to refresh: a panel that is open on another workspace should show the
+/// new snippet without being reopened.
+fn snippet_command(args: &Args) -> ExitCode {
+    let action = args
+        .positional
+        .first()
+        .map(String::as_str)
+        .unwrap_or("list");
+    let store = match action {
+        // Only the two that change the file need a handle that may write, and
+        // asking for one when it is not needed would fail on a read-only home.
+        "add" | "remove" | "delete" => open_store_mut(),
+        _ => open_store(),
+    };
+    let store = match store {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    match action {
+        "add" => {
+            let text = args.positional.get(1).map(String::as_str).unwrap_or("");
+            if text.trim().is_empty() {
+                eprintln!("usage: clipnest snippet add <text> [--label NAME]");
+                eprintln!("       the text is quoted, and \\n in it becomes a new line");
+                return ExitCode::FAILURE;
+            }
+            let text = unescape(text);
+            let label = args.value("--label").unwrap_or("");
+            match store.snippet_add(label, &text) {
+                Ok((id, added)) => {
+                    let what = if added {
+                        i18n::t("saved")
+                    } else {
+                        i18n::t("already saved; its label was updated")
+                    };
+                    println!("{id}: {what}");
+                    let _ = bus_call("Refresh", None);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("clipnest: cannot save the snippet: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "remove" | "delete" => {
+            let Some(id) = args
+                .positional
+                .get(1)
+                .and_then(|value| value.parse::<i64>().ok())
+            else {
+                eprintln!("usage: clipnest snippet remove <id>    (ids come from 'snippet list')");
+                return ExitCode::FAILURE;
+            };
+            match store.snippet_delete(id) {
+                Ok(true) => {
+                    println!("snippet {id} removed");
+                    let _ = bus_call("Refresh", None);
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    eprintln!("clipnest: no snippet with id {id}");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("clipnest: cannot remove the snippet: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "show" => {
+            let Some(id) = args
+                .positional
+                .get(1)
+                .and_then(|value| value.parse::<i64>().ok())
+            else {
+                eprintln!("usage: clipnest snippet show <id>");
+                return ExitCode::FAILURE;
+            };
+            match store.snippet_text(id) {
+                Ok(Some(text)) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    eprintln!("clipnest: no snippet with id {id}");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("clipnest: cannot read the snippet: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "list" => match store.snippets() {
+            Ok(snippets) if snippets.is_empty() => {
+                println!("{}", i18n::t("no snippets yet"));
+                ExitCode::SUCCESS
+            }
+            Ok(snippets) => {
+                for snippet in snippets {
+                    // The label, then the first line: a list of single texts
+                    // cannot be told apart otherwise.
+                    println!(
+                        "{:>4}  {:<24} {}",
+                        snippet.id,
+                        truncate(&snippet.label, 24),
+                        snippet.preview()
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("clipnest: cannot read the snippets: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        other => {
+            eprintln!("clipnest: '{other}' is not a snippet command (add, list, remove)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `\n` and `\t` in a one-line argument become the characters they name, so a
+/// signature with two lines can be saved without a here-document.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn truncate(value: &str, width: usize) -> String {
+    let taken: String = value.chars().take(width).collect();
+    if value.chars().count() > width {
+        format!("{taken}\u{2026}")
+    } else {
+        taken
+    }
 }
 
 fn get_offline(id: u32, out: Option<&str>, raw: bool) -> ExitCode {
@@ -439,8 +675,34 @@ fn get_offline(id: u32, out: Option<&str>, raw: bool) -> ExitCode {
     }
 }
 
+/// Opens the history for reading: a read-only handle when there is a file, a
+/// fresh one when there is not.
+///
+/// Read-only is not only a permission: it is what makes `clipnest list` work
+/// while the daemon holds the database, and it is why this is not the function
+/// to call before writing anything.
 fn open_store() -> Result<db::Store, ExitCode> {
     match db::Store::open_reader().or_else(|_| db::Store::open_default()) {
+        Ok(store) => Ok(store),
+        Err(err) => {
+            eprintln!(
+                "clipnest: cannot read {}: {err}",
+                db::Store::path().display()
+            );
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Opens the history for writing.
+///
+/// `snippet add` and `snippet remove` change the file, and a read-only handle
+/// answers them with "attempt to write a readonly database" - which is what a
+/// live run of `snippet add` did before this existed. The daemon holding the
+/// database is not an obstacle: both sides are in WAL mode and the connection
+/// has a busy timeout.
+fn open_store_mut() -> Result<db::Store, ExitCode> {
+    match db::Store::open_default() {
         Ok(store) => Ok(store),
         Err(err) => {
             eprintln!(
@@ -667,6 +929,45 @@ fn ask_for_paste_permission() {
 }
 
 /// A `Refusals` reply as `"4x image-too-big, 1x text-too-big"`.
+/// A `a(ss)` argument read back as pairs: the shape `Reload`, `Refusals` and
+/// `Categories` all answer with, written once instead of three times.
+fn row_pairs(array: &glib::Variant) -> Vec<(String, String)> {
+    (0..array.n_children())
+        .map(|index| {
+            let entry = array.child_value(index);
+            (
+                entry.child_value(0).str().unwrap_or("?").to_string(),
+                entry.child_value(1).str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The per-tab counts under the counters in `clipnest stats`.
+///
+/// Zero lines are left out: a list of seven numbers that are mostly zero is a
+/// list nobody reads, and the one that is not zero is the point.
+fn print_categories(counts: &[(String, String)]) {
+    let named: Vec<String> = counts
+        .iter()
+        .filter_map(|(tab, count)| {
+            let number: i64 = count.parse().unwrap_or(0);
+            if number == 0 {
+                return None;
+            }
+            let label = kind::Tab::parse(tab).map(|tab| i18n::t(tab.label()).to_string());
+            Some(format!(
+                "{} {}",
+                number,
+                label.unwrap_or_else(|| tab.clone())
+            ))
+        })
+        .collect();
+    if !named.is_empty() {
+        println!("{:<10} {}", i18n::t("by kind"), named.join(", "));
+    }
+}
+
 fn refusal_breakdown(reply: &glib::Variant) -> String {
     let array = reply.child_value(1);
     let mut parts = Vec::new();
@@ -765,6 +1066,11 @@ fn stats() -> ExitCode {
                 )
             });
             print_counters(total, images, pinned, database, reclaimable, refusals);
+            // Best effort in the same way: an older daemon simply has no
+            // per-category answer, and a missing line is better than a wrong one.
+            if let Ok(reply) = bus_call("Categories", Some(&(1000u32,).to_variant())) {
+                print_categories(&row_pairs(&reply));
+            }
             ExitCode::SUCCESS
         }
         Err(_) => {
@@ -786,6 +1092,16 @@ fn stats() -> ExitCode {
                 store.reclaimable_bytes().max(0) as u64,
                 None,
             );
+            // The same counts the daemon would give, worked out from the file:
+            // the tabs are a property of the history, not of the running
+            // process that happens to be reading it.
+            if let Ok(tally) = store.tally("", 1000) {
+                let counts: Vec<(String, String)> = kind::Tab::ALL
+                    .iter()
+                    .map(|tab| (tab.as_str().to_string(), tally.get(*tab).to_string()))
+                    .collect();
+                print_categories(&counts);
+            }
             ExitCode::SUCCESS
         }
     }
@@ -1099,6 +1415,16 @@ fn doctor() -> ExitCode {
         warn("no history database yet (it appears the first time something is copied)");
     }
 
+    // The privacy list is not a problem and is not reported as one - but when
+    // the history is deliberately missing something, that is worth seeing while
+    // looking at the installation, not only in the settings file.
+    if !on_disk.config.skip_apps.is_empty() {
+        pass(&format!(
+            "privacy: copies from {} are never recorded",
+            on_disk.config.skip_apps.join(", ")
+        ));
+    }
+
     // Copies the daemon refused. This is the one failure a clipboard manager can
     // have and stay invisible: the copy is gone, and the only trace was on the
     // daemon's stderr. A refusal is not a broken install - history still works -
@@ -1107,11 +1433,25 @@ fn doctor() -> ExitCode {
         let total = reply.child_value(0).get::<u32>().unwrap_or(0);
         if total > 0 {
             let breakdown = refusal_breakdown(&reply);
-            warnings += 1;
-            warn(&format!(
-                "{total} copies were too large to keep and were not recorded ({breakdown})"
-            ));
-            hint("raise max_text_mb / max_image_mb in 'clipnest config', then 'clipnest reload'");
+            // A refusal because of the skip list is not a size problem and has
+            // a different answer: a copy the user asked not to keep is one the
+            // daemon did exactly right to drop.
+            let reasons = row_pairs(&reply.child_value(1));
+            let skipped = reasons.iter().any(|(reason, _)| reason == "skipped-app");
+            let only_skipped = skipped && reasons.iter().all(|(reason, _)| reason == "skipped-app");
+            if only_skipped {
+                pass(&format!(
+                    "{total} copies were left out on purpose (they came from a skipped application)"
+                ));
+            } else {
+                warnings += 1;
+                warn(&format!("{total} copies were refused ({breakdown})"));
+                if skipped {
+                    hint("skipped-app is the privacy list; the rest are size limits (max_text_mb / max_image_mb)");
+                } else {
+                    hint("raise max_text_mb / max_image_mb in 'clipnest config', then 'clipnest reload'");
+                }
+            }
         }
     }
 
@@ -1661,7 +2001,14 @@ fn activation_token() -> String {
 /// `FLAGS` is the list a bare `--force` is checked against, so an option that
 /// works but is missing here would print a warning that lies; `WITH_VALUE` is
 /// what decides whether the next token is consumed as a value.
-const WITH_VALUE: [&str; 4] = ["--limit", "--out", "--search", "--binding"];
+const WITH_VALUE: [&str; 6] = [
+    "--limit",
+    "--out",
+    "--search",
+    "--binding",
+    "--tab",
+    "--label",
+];
 const FLAGS: [&str; 3] = ["--json", "--raw", "--force"];
 
 /// Tiny option parser: `--flag`, `--key value`, `--key=value`, and `--` to stop
@@ -1922,11 +2269,81 @@ mod tests {
         Row {
             id,
             kind: kind.to_string(),
+            category: kind::classify(kind == "image", preview).as_str(),
             preview: preview.to_string(),
             width: 0,
             height: 0,
             pinned: id.is_multiple_of(2),
         }
+    }
+
+    #[test]
+    fn a_row_reports_what_it_is_in_json() {
+        // The category in the JSON is worked out from the preview the same JSON
+        // carries, so a consumer can check it rather than trust it.
+        let rows = [
+            row(1, "text", "a plain note"),
+            row(2, "text", "someone@example.com"),
+            row(3, "text", "https://example.com/x"),
+            row(4, "text", "ghp_0123456789abcdefghijklmnopqrstuvwx"),
+            row(5, "image", "Image 12x34"),
+        ];
+        let printed = json_array(&rows);
+        let parsed: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        let categories: Vec<&str> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value["category"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            categories,
+            vec!["text", "email", "link", "secret", "image"],
+            "{printed}"
+        );
+        // And a row read back off the bus classifies the same way.
+        let entry = (7u32, "text", "https://example.com", 0u32, 0u32, false).to_variant();
+        assert_eq!(Row::from_variant(&entry).category, "link");
+    }
+
+    #[test]
+    fn the_tab_option_accepts_every_tab_and_nothing_else() {
+        for tab in kind::Tab::ALL {
+            let args = parse(&["list", "--tab", tab.as_str()]);
+            assert!(
+                args.problems.is_empty(),
+                "{}: {:?}",
+                tab.as_str(),
+                args.problems
+            );
+            assert_eq!(args.value("--tab"), Some(tab.as_str()));
+        }
+        // The aliases the config file accepts work here too.
+        assert_eq!(kind::Tab::parse("passwords"), Some(kind::Tab::Secrets));
+        // An unknown tab is caught before anything is read.
+        let args = parse(&["list", "--tab", "nonsense"]);
+        assert_eq!(args.value("--tab"), Some("nonsense"));
+        assert_eq!(kind::Tab::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn a_snippet_argument_becomes_real_text() {
+        assert_eq!(unescape("one\\ntwo"), "one\ntwo");
+        assert_eq!(unescape("tab\\there"), "tab\there");
+        assert_eq!(unescape("back\\\\slash"), "back\\slash");
+        // Anything else after a backslash keeps its backslash, rather than
+        // turning `C:\\path` into a letter soup.
+        assert_eq!(unescape("C:\\path"), "C:\\path");
+        assert_eq!(unescape("trailing\\"), "trailing\\");
+        assert_eq!(unescape("plain"), "plain");
+    }
+
+    #[test]
+    fn a_long_label_is_cut_where_it_can_be_seen() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("abcdefghij", 5), "abcde\u{2026}");
+        // Counted in characters, not bytes: a Persian label is not cut in half.
+        assert_eq!(truncate("سلام دنیا", 4), "سلام\u{2026}");
     }
 
     #[test]

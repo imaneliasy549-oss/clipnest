@@ -164,6 +164,59 @@ export function textWithinLimit(text, limitBytes, byteLength = utf8Length) {
 }
 
 /**
+ * The D-Bus method that sends one kind of payload.
+ *
+ * The daemon grew `PushTextFrom`/`PushImageFrom` to receive the name of the
+ * application a copy came from, which is what the user's skip list is matched
+ * against. They are separate methods rather than an extra argument so that a
+ * daemon from an older build still answers `PushText` - the extension asks for
+ * the newer name, and falls back to this one when it does not exist (see
+ * `isUnknownMethodError`).
+ */
+export function pushMethod(kind, withApp) {
+    const base = kind === 'image' ? 'PushImage' : 'PushText';
+    return withApp ? `${base}From` : base;
+}
+
+/**
+ * The signature of that call: `(s)` for text and `(say)` for an image, each
+ * with an extra string for the application name when it is being sent.
+ */
+export function pushSignature(kind, withApp) {
+    const base = kind === 'image' ? 'say' : 's';
+    return withApp ? `(${base}s)` : `(${base})`;
+}
+
+/**
+ * Whether a D-Bus error means "that method does not exist", which is the one
+ * error worth retrying differently: it is not a failure, it is a daemon that is
+ * older than this extension. Anything else (the daemon restarting, a permission
+ * problem) must keep its real answer.
+ */
+export function isUnknownMethodError(message) {
+    if (typeof message !== 'string')
+        return false;
+    // `UnknownMethod` covers both spellings dbus-daemon produces - a missing
+    // method and a missing interface - while `ServiceUnknown` (the daemon is not
+    // running, which is the normal state at login) must not be mistaken for
+    // either: retrying an older call would not help, and it would make this
+    // extension stop trying the newer one for the rest of the session.
+    return /unknownmethod|no such method|no such interface/i.test(message);
+}
+
+/**
+ * The application name to send with a copy: the window class of the focused
+ * window, trimmed and capped. An empty string means "we could not tell", and
+ * the daemon then records the copy exactly as it would have before this existed.
+ */
+export function applicationOf(wmClass, limit = 128) {
+    if (typeof wmClass !== 'string')
+        return '';
+    const trimmed = wmClass.trim();
+    return trimmed.length > limit ? trimmed.slice(0, limit) : trimmed;
+}
+
+/**
  * Reads the daemon's answer to a push.
  *
  * Returns `null` when the payload was kept, and the reason as a string when it

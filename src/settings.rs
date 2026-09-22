@@ -20,7 +20,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::gdk;
 
-use crate::config::{Config, BYTES_PER_MB};
+use crate::config::{self, Config, BYTES_PER_MB};
 use crate::i18n::{self, t};
 use crate::paste;
 use crate::{app, install};
@@ -54,6 +54,10 @@ fn range(key: &str) -> (i64, i64) {
 }
 
 /// One row per setting, kept so the window can be read back and reset.
+///
+/// The panel shortcut is deliberately not here: it does not live in
+/// `config.ini`, it lives in GNOME's own keybindings, and the row that changes
+/// it writes there instead (see `shortcut_row`).
 struct Fields {
     max_items: adw::SpinRow,
     image_budget_mb: adw::SpinRow,
@@ -64,6 +68,10 @@ struct Fields {
     max_age_days: adw::SpinRow,
     paste_key: adw::EntryRow,
     language: adw::ComboRow,
+    default_tab: adw::ComboRow,
+    passwords_tab: adw::SwitchRow,
+    mask_secrets: adw::SwitchRow,
+    skip_apps: adw::EntryRow,
 }
 
 /// A numeric row: the bounds for `key`, and a unit hint in the subtitle.
@@ -113,6 +121,12 @@ fn collect(fields: &Fields) -> Result<Config, Vec<String>> {
         return Err(problems);
     }
 
+    // The combo lists the tabs in `Tab::ALL` order, so the index is the tab.
+    let default_tab = crate::kind::Tab::ALL
+        .get(fields.default_tab.selected() as usize)
+        .copied()
+        .unwrap_or(crate::kind::Tab::All);
+
     Ok(Config {
         max_items: fields.max_items.value() as i64,
         image_budget_bytes: fields.image_budget_mb.value() as i64 * BYTES_PER_MB,
@@ -123,6 +137,13 @@ fn collect(fields: &Fields) -> Result<Config, Vec<String>> {
         max_age_days: fields.max_age_days.value() as i64,
         paste_key,
         language,
+        default_tab,
+        // A switch row keeps its state in its `active` property.
+        passwords_tab: fields.passwords_tab.is_active(),
+        mask_secrets: fields.mask_secrets.is_active(),
+        // The same parser the file uses, so `keepassxc, bitwarden` typed here
+        // and the same line in the file cannot mean two different things.
+        skip_apps: config::app_list(&fields.skip_apps.text()),
     })
 }
 
@@ -239,12 +260,41 @@ fn build(app: &adw::Application) {
         fields.panel_limit.clone().upcast(),
         fields.poll_interval_ms.clone().upcast(),
         fields.max_age_days.clone().upcast(),
-        fields.paste_key.clone().upcast(),
         fields.language.clone().upcast(),
     ] {
         limits.add(row);
     }
     view.add(&limits);
+
+    // ---- what the panel shows ---------------------------------------------
+    let panel = adw::PreferencesGroup::new();
+    panel.set_title(t("Panel"));
+    panel.set_description(Some(t(
+        "How the clipboard list looks and behaves when you open it",
+    )));
+    for row in &[
+        fields.default_tab.clone().upcast::<adw::PreferencesRow>(),
+        fields.paste_key.clone().upcast(),
+        shortcut_row(&window, &toasts).upcast(),
+    ] {
+        panel.add(row);
+    }
+    view.add(&panel);
+
+    // ---- privacy -----------------------------------------------------------
+    let privacy = adw::PreferencesGroup::new();
+    privacy.set_title(t("Privacy"));
+    privacy.set_description(Some(t(
+        "Nothing leaves this machine; these decide what is kept at all",
+    )));
+    for row in &[
+        fields.passwords_tab.clone().upcast::<adw::PreferencesRow>(),
+        fields.mask_secrets.clone().upcast(),
+        fields.skip_apps.clone().upcast(),
+    ] {
+        privacy.add(row);
+    }
+    view.add(&privacy);
 
     // ---- lines the file could not be understood ---------------------------
     //
@@ -397,6 +447,10 @@ fn reset_fields(fields: &Fields) {
         .paste_key
         .set_text(&paste_key_text(&Config::default()));
     fields.language.set_selected(0);
+    fields.default_tab.set_selected(0);
+    fields.passwords_tab.set_active(defaults.passwords_tab);
+    fields.mask_secrets.set_active(defaults.mask_secrets);
+    fields.skip_apps.set_text(&defaults.skip_apps.join(", "));
 }
 
 /// The widgets for one set of settings, without a window around them.
@@ -476,7 +530,50 @@ fn fields_for(base: &Config) -> Fields {
             });
             row
         },
+        default_tab: {
+            let row = adw::ComboRow::new();
+            row.set_title(t("Tab the panel opens on"));
+            let names: Vec<&str> = crate::kind::Tab::ALL
+                .iter()
+                .map(|tab| t(tab.label()))
+                .collect();
+            row.set_model(Some(&gtk::StringList::new(&names)));
+            row.set_selected(
+                crate::kind::Tab::ALL
+                    .iter()
+                    .position(|tab| *tab == base.default_tab)
+                    .unwrap_or(0) as u32,
+            );
+            row
+        },
+        passwords_tab: switch(
+            "Offer the Passwords tab",
+            "Groups everything that looks like a credential in one place",
+            base.passwords_tab,
+        ),
+        mask_secrets: switch(
+            "Hide credentials until selected",
+            "A password is drawn as dots until you pick it",
+            base.mask_secrets,
+        ),
+        skip_apps: {
+            let row = adw::EntryRow::new();
+            row.set_title(t("Never record copies from these applications"));
+            row.set_tooltip_text(Some(t(
+                "Separated by commas. Matched against the name GNOME reports for the window",
+            )));
+            row.set_text(&base.skip_apps.join(", "));
+            row
+        },
     }
+}
+
+fn switch(title: &'static str, subtitle: &'static str, value: bool) -> adw::SwitchRow {
+    let row = adw::SwitchRow::new();
+    row.set_title(t(title));
+    row.set_subtitle(t(subtitle));
+    row.set_active(value);
+    row
 }
 
 fn paste_key_text(config: &Config) -> String {
@@ -485,6 +582,149 @@ fn paste_key_text(config: &Config) -> String {
         .as_ref()
         .map(paste::Accelerator::describe)
         .unwrap_or_else(|| "none".to_string())
+}
+
+/// The shortcut those buttons are registered for, as GNOME currently has it.
+fn registered_binding() -> Option<String> {
+    install::shortcut_settings()
+        .map(|(_, binding, _)| binding)
+        .filter(|binding| !binding.trim().is_empty())
+}
+
+/// The row that changes the panel shortcut by pressing it.
+///
+/// This one setting does not live in `config.ini` and does not wait for Apply:
+/// it is a GNOME keybinding, and it is written the moment the keys are pressed,
+/// which is what a key recorder is expected to do. The subtitle says so, because
+/// a row that ignores the Apply button without explaining itself looks broken.
+fn shortcut_row(parent: &adw::ApplicationWindow, toasts: &adw::ToastOverlay) -> adw::ActionRow {
+    let row = adw::ActionRow::new();
+    row.set_title(t("Panel shortcut"));
+    row.set_subtitle(t(
+        "Registered in GNOME \u{00b7} applied immediately, not by Apply",
+    ));
+
+    let label = gtk::Label::new(Some(
+        &registered_binding().unwrap_or_else(|| t("not set").to_string()),
+    ));
+    label.add_css_class("dim-label");
+    row.add_suffix(&label);
+
+    let button = gtk::Button::with_label(t("Change"));
+    {
+        let parent = parent.clone();
+        let toasts = toasts.clone();
+        let label = label.clone();
+        button.connect_clicked(move |_| {
+            let label = label.clone();
+            let toasts = toasts.clone();
+            record_shortcut(&parent, move |binding, conflicts| {
+                label.set_text(&binding);
+                let message = match conflicts.first() {
+                    Some(conflict) => format!(
+                        "{} \u{00b7} {binding} {} {conflict}",
+                        t("Saved"),
+                        t("also triggers")
+                    ),
+                    None => format!("{} \u{00b7} {binding}", t("Saved")),
+                };
+                toasts.add_toast(adw::Toast::new(&message));
+            });
+        });
+    }
+    row.add_suffix(&button);
+    row
+}
+
+/// A small window that records one key combination.
+///
+/// It has to be a window of its own: the keys are captured, so nothing else may
+/// be listening. Escape leaves without changing anything, and every refusal - a
+/// modifier on its own, a bare letter that would swallow that key everywhere -
+/// is printed in the window so the next press can be a different one.
+fn record_shortcut(
+    parent: &adw::ApplicationWindow,
+    on_done: impl Fn(String, Vec<String>) + 'static,
+) {
+    let dialog = adw::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .default_width(400)
+        .build();
+    dialog.set_title(Some(t("Press the keys")));
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+
+    let heading = gtk::Label::new(Some(t("Press the keys you want")));
+    heading.add_css_class("title-2");
+    content.append(&heading);
+
+    // One line for the outcome, always present: an empty window that ignores a
+    // key press looks frozen rather than explanatory.
+    let message = gtk::Label::new(None);
+    message.add_css_class("dim-label");
+    message.set_wrap(true);
+    message.set_text(t("Esc cancels"));
+    message.set_tooltip_text(Some(t("Esc cancels")));
+    content.append(&message);
+
+    let close = gtk::Button::with_label(t("Cancel"));
+    {
+        let dialog = dialog.clone();
+        close.connect_clicked(move |_| dialog.close());
+    }
+    content.append(&close);
+    dialog.set_content(Some(&content));
+
+    let on_done = Rc::new(on_done);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let dialog = dialog.clone();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            // Escape belongs to the dialog, so it cannot also be the shortcut.
+            if key == gdk::Key::Escape {
+                dialog.close();
+                return gtk::glib::Propagation::Stop;
+            }
+            let Some(name) = key.name() else {
+                message.set_text(t("that key has no name to register"));
+                return gtk::glib::Propagation::Stop;
+            };
+            let pressed = install::Pressed {
+                key: name.to_string(),
+                control: state.contains(gdk::ModifierType::CONTROL_MASK),
+                shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+                alt: state.contains(gdk::ModifierType::ALT_MASK),
+                // GDK reports the Windows key as either of these, depending on
+                // the keyboard map; both mean Super here.
+                super_key: state.contains(gdk::ModifierType::SUPER_MASK)
+                    || state.contains(gdk::ModifierType::META_MASK),
+            };
+            let binding = match install::binding_from_press(&pressed) {
+                Ok(binding) => binding,
+                Err(err) => {
+                    message.set_text(&err);
+                    return gtk::glib::Propagation::Stop;
+                }
+            };
+            match install::set_shortcut(&binding) {
+                Ok(conflicts) => {
+                    on_done(binding, conflicts);
+                    dialog.close();
+                }
+                Err(err) => message.set_text(&err),
+            }
+            gtk::glib::Propagation::Stop
+        });
+    }
+    dialog.add_controller(keys);
+    dialog.present();
 }
 
 /// The daemon's own line: its version, what it says, and whether the settings it

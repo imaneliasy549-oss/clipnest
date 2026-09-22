@@ -461,23 +461,49 @@ pub fn binding_conflicts(binding: &str) -> Vec<String> {
 /// Registers the panel shortcut in GNOME's custom keybindings. `binding`
 /// defaults to `SHORTCUT_BINDING`, which is what `make install` uses.
 pub fn setup_shortcut(binding: Option<&str>) -> ExitCode {
-    if !schema_exists(PARENT_SCHEMA) || !schema_exists(CHILD_SCHEMA) {
-        eprintln!("clipnest: the GNOME media-keys schemas are not installed");
-        return ExitCode::FAILURE;
+    let binding = binding.unwrap_or(SHORTCUT_BINDING);
+    match set_shortcut(binding) {
+        Ok(conflicts) => {
+            println!(
+                "shortcut registered: {binding} runs '{}'",
+                shortcut_command()
+            );
+            if !binding_is_default(binding) {
+                println!(
+                    "note: custom binding; clipnest setup-shortcut goes back to {SHORTCUT_BINDING}"
+                );
+            }
+            for conflict in conflicts {
+                eprintln!("warning: {binding} also triggers {conflict}");
+                eprintln!(
+                    "         pick another binding, or free that one in Settings \u{2192} Keyboard"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("clipnest: {err}");
+            if split_binding(binding).is_err() {
+                eprintln!("         try something like '{SHORTCUT_BINDING}' or 'F9'");
+            }
+            ExitCode::FAILURE
+        }
     }
+}
 
-    let binding = match binding {
-        Some(binding) => binding,
-        None => SHORTCUT_BINDING,
-    };
-    if let Err(err) = split_binding(binding) {
-        eprintln!("clipnest: {err}");
-        eprintln!("         try something like '{SHORTCUT_BINDING}' or 'F9'");
-        return ExitCode::FAILURE;
+/// Registers `binding` in GNOME's custom keybindings and answers with the
+/// shortcuts it collides with.
+///
+/// Split out of `setup_shortcut` so the settings window can register a binding
+/// the user just pressed without going through a command line that prints to
+/// stdout: the two paths differ in how they report, not in what they do.
+pub fn set_shortcut(binding: &str) -> Result<Vec<String>, String> {
+    if !schema_exists(PARENT_SCHEMA) || !schema_exists(CHILD_SCHEMA) {
+        return Err("the GNOME media-keys schemas are not installed".to_string());
     }
+    split_binding(binding)?;
 
     let command = shortcut_command();
-
     let parent = gio::Settings::new(PARENT_SCHEMA);
     let mut bindings: Vec<String> = parent
         .strv("custom-keybindings")
@@ -486,30 +512,103 @@ pub fn setup_shortcut(binding: Option<&str>) -> ExitCode {
         .collect();
     if !bindings.iter().any(|path| path == SHORTCUT_PATH) {
         bindings.push(SHORTCUT_PATH.to_string());
-        if let Err(err) = parent.set_strv("custom-keybindings", bindings) {
-            eprintln!("clipnest: cannot register the custom keybinding: {err}");
-            return ExitCode::FAILURE;
-        }
+        parent
+            .set_strv("custom-keybindings", bindings)
+            .map_err(|err| format!("cannot register the custom keybinding: {err}"))?;
     }
 
     let child = gio::Settings::with_path(CHILD_SCHEMA, SHORTCUT_PATH);
     child.set_string("name", "ClipNest").ok();
     child.set_string("command", &command).ok();
-    if let Err(err) = child.set_string("binding", binding) {
-        eprintln!("clipnest: cannot set the keybinding: {err}");
-        return ExitCode::FAILURE;
-    }
+    child
+        .set_string("binding", binding)
+        .map_err(|err| format!("cannot set the keybinding: {err}"))?;
     gio::Settings::sync();
+    Ok(binding_conflicts(binding))
+}
 
-    println!("shortcut registered: {binding} runs '{command}'");
-    if !binding_is_default(binding) {
-        println!("note: custom binding; clipnest setup-shortcut goes back to {SHORTCUT_BINDING}");
+/// A key press as the window sees it: the key name GDK uses, and which
+/// modifiers were held.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pressed {
+    pub key: String,
+    pub control: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub super_key: bool,
+}
+
+/// Turns a key press into the binding GNOME should register, or explains why it
+/// cannot be one.
+///
+/// The modifiers come out in the canonical order (`normalize_binding` sorts the
+/// same way), so what the window shows and what is written to GNOME are the same
+/// string. Two rules are enforced here rather than discovered later: a modifier
+/// on its own names no key, and a printable key without any modifier would
+/// swallow that key everywhere on the desktop - `v` alone is refused, `F9` is
+/// not, because no application types with F9.
+pub fn binding_from_press(press: &Pressed) -> Result<String, String> {
+    let key = press.key.trim();
+    if key.is_empty() {
+        return Err("no key was pressed".to_string());
     }
-    for conflict in binding_conflicts(binding) {
-        eprintln!("warning: {binding} also triggers {conflict}");
-        eprintln!("         pick another binding, or free that one in Settings \u{2192} Keyboard");
+    if is_modifier_key(key) {
+        return Err("that is a modifier on its own; hold it and press a key".to_string());
     }
-    ExitCode::SUCCESS
+    let mut names: Vec<&str> = Vec::new();
+    if press.alt {
+        names.push("Alt");
+    }
+    if press.control {
+        names.push("Control");
+    }
+    if press.shift {
+        names.push("Shift");
+    }
+    if press.super_key {
+        names.push("Super");
+    }
+    // Shift is not enough on its own: `<Shift>v` would take capital V away from
+    // every application. A function key is the one thing that can stand alone.
+    let strong = press.control || press.alt || press.super_key;
+    if !strong && !is_function_key(key) {
+        return Err(format!(
+            "'{key}' needs Control, Alt or Super, or a key like F9 on its own"
+        ));
+    }
+    let binding: String = names
+        .iter()
+        .map(|name| format!("<{name}>"))
+        .collect::<String>()
+        + key;
+    split_binding(&binding)?;
+    Ok(binding)
+}
+
+/// Whether a key can stand on its own as a shortcut: the function row, which no
+/// application types with.
+fn is_function_key(key: &str) -> bool {
+    match key.strip_prefix('F') {
+        Some(number) => number
+            .parse::<u32>()
+            .is_ok_and(|number| (1..=35).contains(&number)),
+        None => false,
+    }
+}
+
+/// Whether the key GDK reported *is* a modifier - `Control_L`, `Caps_Lock` and
+/// the rest. Pressing one produces no binding; the user is still holding it.
+fn is_modifier_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix("_l")
+        .or_else(|| lower.strip_suffix("_r"))
+        .unwrap_or(&lower);
+    canonical_modifier(stem).is_some()
+        || matches!(
+            stem,
+            "caps_lock" | "num_lock" | "scroll_lock" | "iso_level3_shift" | "iso_level5_shift"
+        )
 }
 
 pub fn remove_shortcut() -> ExitCode {
@@ -769,6 +868,65 @@ fn restart_service() {
 mod tests {
     use super::*;
     use crate::config;
+
+    fn press(key: &str, control: bool, shift: bool, alt: bool, super_key: bool) -> Pressed {
+        Pressed {
+            key: key.to_string(),
+            control,
+            shift,
+            alt,
+            super_key,
+        }
+    }
+
+    #[test]
+    fn a_key_press_becomes_the_binding_gnome_will_register() {
+        // The default, pressed the way a person presses it.
+        assert_eq!(
+            binding_from_press(&press("v", false, true, false, true)).unwrap(),
+            "<Shift><Super>v"
+        );
+        // The modifiers come out in the order `normalize_binding` sorts them, so
+        // what the window shows is already the canonical spelling.
+        assert_eq!(
+            binding_from_press(&press("c", true, true, true, false)).unwrap(),
+            "<Alt><Control><Shift>c"
+        );
+        // A function key stands on its own, and says so the same way.
+        assert_eq!(
+            binding_from_press(&press("F9", false, false, false, false)).unwrap(),
+            "F9"
+        );
+        // Two presses that mean the same thing read the same.
+        assert_eq!(
+            normalize_binding(&binding_from_press(&press("V", false, true, false, true)).unwrap()),
+            normalize_binding("<Super><Shift>v")
+        );
+    }
+
+    #[test]
+    fn a_press_that_would_capture_the_keyboard_is_refused() {
+        // A bare letter would swallow that key in every application.
+        assert!(binding_from_press(&press("v", false, false, false, false)).is_err());
+        // Shift is not a modifier worth capturing on its own either.
+        assert!(binding_from_press(&press("v", false, true, false, false)).is_err());
+        // A modifier by itself names no key, in either spelling GDK uses.
+        for modifier in ["Super_L", "Control_L", "Shift_R", "Alt_L", "Caps_Lock"] {
+            let error = binding_from_press(&press(modifier, false, true, false, true))
+                .expect_err("a modifier alone is not a shortcut");
+            assert!(error.contains("modifier"), "{modifier}: {error}");
+        }
+        // And a key GDK cannot name is refused by the same grammar the CLI uses.
+        assert!(binding_from_press(&press("not-a-key", false, true, false, true)).is_err());
+        assert!(binding_from_press(&press("  ", false, true, false, true)).is_err());
+    }
+
+    #[test]
+    fn a_refused_press_says_what_to_do_instead() {
+        let error = binding_from_press(&press("v", false, false, false, false)).unwrap_err();
+        assert!(error.contains("Control"), "{error}");
+        assert!(error.contains("F9"), "{error}");
+    }
 
     /// One file of the extension as this binary ships it.
     fn bundled(name: &str) -> &'static str {
