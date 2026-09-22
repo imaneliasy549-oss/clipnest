@@ -155,7 +155,10 @@ pub fn extension_files() -> [(&'static str, &'static str); 3] {
     [
         ("metadata.json", include_str!("../extension/metadata.json")),
         ("extension.js", include_str!("../extension/extension.js")),
-        ("lib/clipboard.js", include_str!("../extension/lib/clipboard.js")),
+        (
+            "lib/clipboard.js",
+            include_str!("../extension/lib/clipboard.js"),
+        ),
     ]
 }
 
@@ -169,11 +172,11 @@ pub fn extension_dir() -> PathBuf {
 /// searches them: the user's own copy wins over a packaged one.
 pub fn extension_candidates() -> Vec<PathBuf> {
     let mut dirs = vec![extension_dir()];
-    dirs.extend(
-        SYSTEM_DATA_DIRS
-            .iter()
-            .map(|base| PathBuf::from(base).join("gnome-shell/extensions").join(UUID)),
-    );
+    dirs.extend(SYSTEM_DATA_DIRS.iter().map(|base| {
+        PathBuf::from(base)
+            .join("gnome-shell/extensions")
+            .join(UUID)
+    }));
     dirs
 }
 
@@ -267,10 +270,7 @@ pub fn command_output(program: &str, args: &[&str]) -> String {
 /// Whether a program is on `$PATH`.
 pub fn have(program: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths)
-                .any(|dir| dir.join(program).is_file())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
         .unwrap_or(false)
 }
 
@@ -279,7 +279,8 @@ pub fn have(program: &str) -> bool {
 // --------------------------------------------------------------------------
 
 fn write_extension_files(target: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(target).map_err(|err| format!("cannot create {}: {err}", target.display()))?;
+    std::fs::create_dir_all(target)
+        .map_err(|err| format!("cannot create {}: {err}", target.display()))?;
     for (name, contents) in extension_files() {
         let path = target.join(name);
         // `lib/clipboard.js` lives in a subdirectory; a copy that silently
@@ -342,8 +343,8 @@ fn enable_extension() {
 /// it and switch it on for this user.
 pub fn install_extension() -> ExitCode {
     let target = extension_dir();
-    let packaged = installed_extension_dir()
-        .filter(|dir| *dir != target && extension_is_current(dir));
+    let packaged =
+        installed_extension_dir().filter(|dir| *dir != target && extension_is_current(dir));
 
     match &packaged {
         Some(dir) => println!(
@@ -366,7 +367,11 @@ pub fn install_extension() -> ExitCode {
         );
         eprintln!("         the first one in this list is what gnome-shell loads:");
         for dir in extension_candidates() {
-            eprintln!("           {}{}", dir.display(), if dir.is_dir() { "" } else { " (absent)" });
+            eprintln!(
+                "           {}{}",
+                dir.display(),
+                if dir.is_dir() { "" } else { " (absent)" }
+            );
         }
         eprintln!("         refresh it with 'clipnest install-extension'");
     }
@@ -498,9 +503,7 @@ pub fn setup_shortcut(binding: Option<&str>) -> ExitCode {
 
     println!("shortcut registered: {binding} runs '{command}'");
     if !binding_is_default(binding) {
-        println!(
-            "note: custom binding; clipnest setup-shortcut goes back to {SHORTCUT_BINDING}"
-        );
+        println!("note: custom binding; clipnest setup-shortcut goes back to {SHORTCUT_BINDING}");
     }
     for conflict in binding_conflicts(binding) {
         eprintln!("warning: {binding} also triggers {conflict}");
@@ -823,7 +826,10 @@ mod tests {
         // quietly keep using its fallbacks.
         let extension = bundled_js();
         for key in config::WIRE_KEYS {
-            assert!(extension.contains(key), "the extension never mentions '{key}'");
+            assert!(
+                extension.contains(key),
+                "the extension never mentions '{key}'"
+            );
         }
     }
 
@@ -836,7 +842,9 @@ mod tests {
             assert!(contents.contains('\n'), "{name} looks truncated");
         }
         assert!(
-            extension_files().iter().any(|(name, _)| *name == "lib/clipboard.js"),
+            extension_files()
+                .iter()
+                .any(|(name, _)| *name == "lib/clipboard.js"),
             "the module extension.js imports has to be shipped too"
         );
         // The import has to name the path the package installs under.
@@ -925,7 +933,10 @@ mod tests {
             "Print",
             "<Super>Page_Up",
         ] {
-            assert!(split_binding(binding).is_ok(), "{binding} should be accepted");
+            assert!(
+                split_binding(binding).is_ok(),
+                "{binding} should be accepted"
+            );
         }
         for binding in [
             "",
@@ -942,7 +953,10 @@ mod tests {
             "<Super>,",
             "<Mod4>v",
         ] {
-            assert!(split_binding(binding).is_err(), "{binding} should be rejected");
+            assert!(
+                split_binding(binding).is_err(),
+                "{binding} should be rejected"
+            );
         }
     }
 
@@ -954,10 +968,17 @@ mod tests {
             let err = split_binding(binding).unwrap_err();
             assert!(err.contains("missing its brackets"), "{binding}: {err}");
         }
-        assert!(split_binding("Win+v").unwrap_err().contains("write '<Super>v'"));
+        assert!(split_binding("Win+v")
+            .unwrap_err()
+            .contains("write '<Super>v'"));
         let err = split_binding("<Mod4>v").unwrap_err();
-        assert!(err.contains("X11 name") && err.contains("'<Super>'"), "{err}");
-        assert!(split_binding("<Super>vg").unwrap_err().contains("GDK knows"));
+        assert!(
+            err.contains("X11 name") && err.contains("'<Super>'"),
+            "{err}"
+        );
+        assert!(split_binding("<Super>vg")
+            .unwrap_err()
+            .contains("GDK knows"));
     }
 
     #[test]
@@ -977,7 +998,10 @@ mod tests {
         assert_eq!(normalize_binding("<Control>P").unwrap(), "<ctrl>p");
         assert_eq!(normalize_binding("<Primary>P").unwrap(), "<ctrl>p");
         // Primary is Control, so this one is genuinely a different shortcut.
-        assert_ne!(normalize_binding("<Primary><Shift><Super>v").unwrap(), wanted);
+        assert_ne!(
+            normalize_binding("<Primary><Shift><Super>v").unwrap(),
+            wanted
+        );
         // Settings values that are not accelerators at all are not bindings.
         assert!(normalize_binding("/org/gnome/shell/keybindings/").is_none());
         assert!(normalize_binding("['<Super>v']").is_none());
@@ -1012,7 +1036,9 @@ mod tests {
         assert!(services[2].ends_with(format!("{BUS_NAME}.service")));
         let units = unit_candidates();
         assert_eq!(units[0], unit_path());
-        assert!(units.iter().any(|path| path.starts_with("/usr/lib/systemd/user")));
+        assert!(units
+            .iter()
+            .any(|path| path.starts_with("/usr/lib/systemd/user")));
     }
 
     #[test]

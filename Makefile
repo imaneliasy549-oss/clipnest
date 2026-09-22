@@ -49,7 +49,8 @@ define ubuntu_release
   esac
 endef
 
-.PHONY: build check check-rust test-extension bootstrap install uninstall enable \
+.PHONY: build check check-rust check-format fmt test-extension bootstrap install \
+        uninstall enable \
         disable restart clean deb deb-verify smoke \
         install-portal-guard uninstall-portal-guard \
         dist dist-deb dist-tarball dist-source dist-extra dist-notes dist-verify \
@@ -58,13 +59,36 @@ endef
 build:
 	cargo build --release
 
-# Everything the test suite is: the Rust tests, the JavaScript ones, and the
-# linter. `check-rust` is the half that needs no gjs or node.
-check: check-rust test-extension
+# Everything the test suite is: the Rust tests, the JavaScript ones, the linter
+# and the formatter. `check-rust` is the half that needs no gjs or node.
+check: check-format check-rust test-extension
 
 check-rust:
 	cargo clippy --all-targets -- -D warnings
 	cargo test
+
+# rustfmt ships inside the toolchain's own bin directory, which is not always on
+# PATH - a rust installed from a distribution package puts `cargo` in /usr/bin
+# while `cargo-fmt` stays in the sysroot. Without this, `cargo fmt` answers "no
+# such command" and a formatting check that silently does nothing is worse than
+# no check at all.
+RUSTFMT_PATH := $(shell rustc --print sysroot 2>/dev/null)/bin
+CARGO_FMT := PATH="$(RUSTFMT_PATH):$$PATH" cargo fmt --all
+
+fmt:
+	$(CARGO_FMT)
+
+check-format:
+	@if [ -x "$(RUSTFMT_PATH)/rustfmt" ]; then \
+	  echo "rustfmt: $(CARGO_FMT) -- --check"; \
+	  $(CARGO_FMT) -- --check; \
+	elif [ -n "$$CI" ]; then \
+	  echo "rustfmt: missing from $(RUSTFMT_PATH) and CI is set"; \
+	  echo "        a formatting check that cannot run is a check that passes"; \
+	  exit 1; \
+	else \
+	  echo "rustfmt: skipped, not in $(RUSTFMT_PATH) (install the rustfmt component)"; \
+	fi
 
 # The extension's decisions (image fingerprinting, limits, timeouts) are plain
 # functions in `extension/lib/clipboard.js`, and this runs them for real. gjs is
@@ -79,6 +103,15 @@ test-extension:
 	  node --experimental-default-type=module extension/tests/units.js; \
 	else \
 	  echo "extension: skipped, no gjs and no node on PATH"; \
+	fi
+	@# The tests above import the pure module; `extension.js` itself is only
+	@# parsed when a session starts, so a stray bracket would reach a user first.
+	@# node can be asked to parse it as ESM without resolving the `gi://` imports.
+	@if command -v node >/dev/null 2>&1; then \
+	  for file in extension/extension.js extension/lib/clipboard.js; do \
+	    node --input-type=module --check < $$file || exit 1; \
+	  done; \
+	  echo "extension: both files parse"; \
 	fi
 
 # What a first build needs, checked rather than installed: changing somebody's

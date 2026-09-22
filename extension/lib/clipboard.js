@@ -126,3 +126,61 @@ export function toByteArray(value) {
 export function withinLimit(length, limit) {
     return limit > 0 && length > 0 && length <= limit;
 }
+
+/**
+ * The UTF-8 size of a string, in bytes.
+ *
+ * `String.prototype.length` counts UTF-16 code units, and the limits the daemon
+ * publishes are bytes. Comparing the two directly is how a Persian or emoji
+ * text passes this side's check at twice or three times the real size: the
+ * daemon then refuses it, and the copy is lost with nothing said. On the BMP the
+ * factors are 1, 2 and 3; a character outside it is a surrogate pair, four
+ * bytes over two units.
+ */
+export function utf8Length(text) {
+    let bytes = 0;
+    for (const character of text) {
+        const point = character.codePointAt(0);
+        bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    }
+    return bytes;
+}
+
+/**
+ * Whether a text is small enough to hand to the daemon.
+ *
+ * The counting loop is skipped whenever it cannot change the answer: one UTF-16
+ * code unit is never more than three bytes of UTF-8, so a text that passes at
+ * three bytes per unit passes for real. That keeps the every-poll path (a short
+ * copy, the common case) free of any allocation, and still measures exactly - not
+ * approximately - the handful of large copies that reach the loop.
+ */
+export function textWithinLimit(text, limitBytes, byteLength = utf8Length) {
+    if (limitBytes <= 0 || text.length === 0)
+        return false;
+    if (text.length * 3 <= limitBytes)
+        return true;
+    return byteLength(text) <= limitBytes;
+}
+
+/**
+ * Reads the daemon's answer to a push.
+ *
+ * Returns `null` when the payload was kept, and the reason as a string when it
+ * was not. A daemon from an older build answers nothing at all, and an answer of
+ * an unexpected shape must be treated as "kept": assuming a refusal here would
+ * replace a working daemon's silence with a warning that is not true.
+ */
+export function refusalOf(reply) {
+    if (!reply || typeof reply.deepUnpack !== 'function')
+        return null;
+    let accepted, reason;
+    try {
+        [accepted, reason] = reply.deepUnpack();
+    } catch (e) {
+        return null;
+    }
+    if (accepted !== false)
+        return null;
+    return typeof reason === 'string' && reason.length > 0 ? reason : 'refused';
+}

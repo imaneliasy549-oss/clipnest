@@ -38,7 +38,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          # rustfmt is listed explicitly: `make check` runs the formatting check
+          # too, and it refuses to pass when the component is missing inside CI.
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
 
@@ -70,7 +72,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          # rustfmt is listed explicitly: `make check` runs the formatting check
+          # too, and it refuses to pass when the component is missing inside CI.
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
 
@@ -129,12 +133,11 @@ jobs:
           systemctl --user status clipnest --no-pager || true
 
   fmt:
-    # Advisory on purpose. This project was developed on a machine without
-    # rustfmt, so a hard failure here would be noise rather than a finding: run
-    # `cargo fmt --all` once where rustfmt exists, then drop `continue-on-error`.
-    name: cargo fmt (advisory)
+    # Blocking now. The tree has been formatted with rustfmt once, and until that
+    # happened a hard failure here would have been noise: 73 files' worth of
+    # pre-existing churn is not a finding, it is a backlog.
+    name: cargo fmt
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

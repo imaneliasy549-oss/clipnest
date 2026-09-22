@@ -2,8 +2,11 @@ mod app;
 mod backup;
 mod config;
 mod db;
+mod i18n;
 mod install;
 mod paste;
+mod search;
+mod settings;
 
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
@@ -18,6 +21,7 @@ usage: clipnest <command> [options]
 commands:
   daemon             run the background service (used by systemd)
   setup              finish an installation: extension, shortcut, service
+  settings           open the settings window (GTK)
   toggle             show or hide the clipboard panel
   list               print the recent history
   search <query>     print the history entries containing a query
@@ -33,6 +37,7 @@ commands:
   export <dir>       write the history into a directory
   import <dir>       read a history back out of a directory
   config             print the settings in use, and where they come from
+  reload             apply the settings file to the running daemon
   stats              print counters, file size and reclaimable space
   vacuum             compact the database file
   status             print daemon status
@@ -57,6 +62,11 @@ fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1);
     let command = argv.next().unwrap_or_else(|| "daemon".into());
     let args = Args::parse(argv.collect());
+
+    // Before anything is printed: the language comes from the settings file, and
+    // falls back to the locale. Reading the file is a few hundred bytes, and the
+    // commands that do not care pay nothing for it.
+    i18n::set(i18n::resolve(config::Config::load().config.language));
 
     if !args.problems.is_empty() {
         // A typo used to be a warning and then the command ran anyway, with the
@@ -91,6 +101,7 @@ fn main() -> ExitCode {
         }
         "stats" => stats(),
         "config" => print_config(),
+        "reload" => reload(),
         "export" => {
             let Some(dir) = args.positional.first() else {
                 eprintln!("usage: clipnest export <dir> [--limit N] [--force]");
@@ -165,7 +176,11 @@ fn main() -> ExitCode {
                 Ok(reply) => match reply.child_value(0).str().unwrap_or("missing") {
                     "text" => write_text(reply.child_value(1).str().unwrap_or(""), out.as_deref()),
                     "image" => {
-                        let mime = reply.child_value(4).str().unwrap_or("image/png").to_string();
+                        let mime = reply
+                            .child_value(4)
+                            .str()
+                            .unwrap_or("image/png")
+                            .to_string();
                         let encoded = reply.child_value(5).str().unwrap_or("").to_string();
                         let data = glib::base64_decode(&encoded);
                         write_image(&data, &mime, out.as_deref(), raw)
@@ -176,7 +191,9 @@ fn main() -> ExitCode {
                     }
                 },
                 Err(err) => {
-                    eprintln!("clipnest: daemon unavailable ({err}), reading the database directly");
+                    eprintln!(
+                        "clipnest: daemon unavailable ({err}), reading the database directly"
+                    );
                     get_offline(id, out.as_deref(), raw)
                 }
             }
@@ -263,6 +280,7 @@ fn main() -> ExitCode {
             Err(code) => code,
         },
         "doctor" => doctor(),
+        "settings" => settings(),
         "setup" => {
             let code = install::setup(args.value("--binding"));
             // The daemon is up again at this point, so the one thing that needs
@@ -377,7 +395,10 @@ fn list_offline(needle: &str, limit: u32, json: bool) -> ExitCode {
         Ok(store) => store,
         Err(code) => return code,
     };
-    let items = match store.list(needle, limit as i64) {
+    // `search` and not `list`: the daemon is not running, but a query here has
+    // to mean what the same query means through the daemon - including the
+    // folded Persian comparison, which `list` alone would not do.
+    let items = match store.search(needle, limit as i64) {
         Ok(items) => items,
         Err(err) => {
             eprintln!("clipnest: cannot read the history: {err}");
@@ -422,7 +443,10 @@ fn open_store() -> Result<db::Store, ExitCode> {
     match db::Store::open_reader().or_else(|_| db::Store::open_default()) {
         Ok(store) => Ok(store),
         Err(err) => {
-            eprintln!("clipnest: cannot read {}: {err}", db::Store::path().display());
+            eprintln!(
+                "clipnest: cannot read {}: {err}",
+                db::Store::path().display()
+            );
             Err(ExitCode::FAILURE)
         }
     }
@@ -642,6 +666,69 @@ fn ask_for_paste_permission() {
     }
 }
 
+/// A `Refusals` reply as `"4x image-too-big, 1x text-too-big"`.
+fn refusal_breakdown(reply: &glib::Variant) -> String {
+    let array = reply.child_value(1);
+    let mut parts = Vec::new();
+    for index in 0..array.n_children() {
+        let entry = array.child_value(index);
+        let reason = entry.child_value(0).str().unwrap_or("?").to_string();
+        let count = entry.child_value(1).str().unwrap_or("0").to_string();
+        parts.push(format!("{count}x {reason}"));
+    }
+    parts.join(", ")
+}
+
+/// `clipnest reload`: make the running daemon use the settings file as it is
+/// now.
+///
+/// Without this, editing `config.ini` (or saving the settings window) changes
+/// nothing until the service is restarted, and nothing says so - the settings
+/// look saved and the old limits keep applying.
+fn reload() -> ExitCode {
+    let reply = match call_or_fail("Reload", None) {
+        Ok(reply) => reply,
+        Err(code) => return code,
+    };
+
+    println!("{}\n", i18n::t("the daemon is now using:"));
+    let settings = reply.child_value(0);
+    for index in 0..settings.n_children() {
+        let entry = settings.child_value(index);
+        let key = entry.child_value(0).str().unwrap_or("?").to_string();
+        let value = entry.child_value(1).str().unwrap_or("").to_string();
+        println!("  {key:<17} {value}");
+    }
+
+    let notes = reply.child_value(1);
+    if notes.n_children() == 0 {
+        return ExitCode::SUCCESS;
+    }
+    println!("\nbut the file has lines that could not be understood:");
+    for index in 0..notes.n_children() {
+        if let Some(note) = notes.child_value(index).str() {
+            println!("  - {note}");
+        }
+    }
+    ExitCode::FAILURE
+}
+
+/// `clipnest settings`: the settings window.
+fn settings() -> ExitCode {
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        eprintln!(
+            "clipnest: {}",
+            i18n::t("no display, so the settings window cannot open")
+        );
+        eprintln!(
+            "         edit {} instead, or run 'clipnest config' to see it",
+            config::Config::path().display()
+        );
+        return ExitCode::FAILURE;
+    }
+    settings::run()
+}
+
 /// How much space a delete or a clear handed back, phrased for a report.
 fn freed_note(bytes: u64) -> String {
     if bytes == 0 {
@@ -669,7 +756,15 @@ fn stats() -> ExitCode {
                 Err(_) => (reply.child_value(5).get::<u64>().unwrap_or(0), 0),
             };
             println!("daemon     clipnest {version}");
-            print_counters(total, images, pinned, database, reclaimable);
+            // Best effort: a daemon from before this method existed is not an
+            // error, and "no refusals" and "cannot ask" should not look alike.
+            let refusals = bus_call("Refusals", None).ok().map(|reply| {
+                (
+                    reply.child_value(0).get::<u32>().unwrap_or(0),
+                    refusal_breakdown(&reply),
+                )
+            });
+            print_counters(total, images, pinned, database, reclaimable, refusals);
             ExitCode::SUCCESS
         }
         Err(_) => {
@@ -678,31 +773,55 @@ fn stats() -> ExitCode {
                 Err(code) => return code,
             };
             let (total, images, pinned) = store.stats().unwrap_or((0, 0, 0));
-            println!("daemon     not running (read from the database)");
+            println!(
+                "{:<10} {}",
+                i18n::t("daemon"),
+                i18n::t("not running (read from the database)")
+            );
             print_counters(
                 total.max(0) as u32,
                 images.max(0) as u32,
                 pinned.max(0) as u32,
                 store.disk_bytes().max(0) as u64,
                 store.reclaimable_bytes().max(0) as u64,
+                None,
             );
             ExitCode::SUCCESS
         }
     }
 }
 
-fn print_counters(total: u32, images: u32, pinned: u32, database: u64, reclaimable: u64) {
-    println!("entries    {total}");
-    println!("images     {images}");
-    println!("pinned     {pinned}");
+fn print_counters(
+    total: u32,
+    images: u32,
+    pinned: u32,
+    database: u64,
+    reclaimable: u64,
+    refusals: Option<(u32, String)>,
+) {
+    let (entries, images_label, pinned_label) =
+        (i18n::t("entries"), i18n::t("images"), i18n::t("pinned"));
+    println!("{entries:<10} {total}");
+    println!("{images_label:<10} {images}");
+    println!("{pinned_label:<10} {pinned}");
+    match refusals {
+        // Only when there is something to say: a zero line would train people to
+        // skip the line that matters.
+        Some((count, breakdown)) if count > 0 => {
+            println!("{:<10} {count} ({breakdown})", i18n::t("refused"))
+        }
+        _ => {}
+    }
     println!(
-        "database   {} at {}",
+        "{:<10} {} at {}",
+        i18n::t("database"),
         app::human_bytes(database as i64),
         db::Store::path().display()
     );
     if reclaimable > 0 {
         println!(
-            "reclaimable {} (run 'clipnest vacuum')",
+            "{:<10} {} (run 'clipnest vacuum')",
+            i18n::t("reclaimable"),
             app::human_bytes(reclaimable as i64)
         );
     }
@@ -712,13 +831,19 @@ fn print_counters(total: u32, images: u32, pinned: u32, database: u64, reclaimab
 /// in the file that could not be understood.
 fn print_config() -> ExitCode {
     let loaded = config::Config::load();
-    println!("clipnest {} settings\n", env!("CARGO_PKG_VERSION"));
+    println!(
+        "clipnest {} {}\n",
+        env!("CARGO_PKG_VERSION"),
+        i18n::t("settings")
+    );
     if loaded.found {
-        println!("file       {}", loaded.path.display());
+        println!("{:<10} {}", i18n::t("file"), loaded.path.display());
     } else {
         println!(
-            "file       {} (not found, using the defaults)",
-            loaded.path.display()
+            "{:<10} {} {}",
+            i18n::t("file"),
+            loaded.path.display(),
+            i18n::t("(not found, using the defaults)")
         );
     }
     println!();
@@ -726,8 +851,19 @@ fn print_config() -> ExitCode {
         println!("{key:<17} {value}");
     }
 
+    // The daemon applies the file when it starts and when it is asked to. Saying
+    // which of the two it is doing is the difference between "my edit did
+    // nothing" and knowing why it did nothing.
+    if let Ok(reply) = bus_call("Status", None) {
+        let in_force = reply.child_value(6).str().unwrap_or("").to_string();
+        if !in_force.is_empty() && in_force != loaded.config.digest() {
+            println!("\nthe daemon is still using the settings it started with.");
+            println!("run 'clipnest reload' to put these values in force now.");
+        }
+    }
+
     if !loaded.notes.is_empty() {
-        println!("\nproblems:");
+        println!("\n{}", i18n::t("problems:"));
         for note in &loaded.notes {
             println!("  - {note}");
         }
@@ -778,7 +914,10 @@ fn run_import(dir: &str) -> ExitCode {
     let store = match db::Store::open_default() {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("clipnest: cannot open {}: {err}", db::Store::path().display());
+            eprintln!(
+                "clipnest: cannot open {}: {err}",
+                db::Store::path().display()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -880,6 +1019,11 @@ fn doctor() -> ExitCode {
         install::Layout::Local => pass("layout: running from a build directory"),
     }
 
+    // The settings file as it is right now. The daemon reports the fingerprint
+    // of the ones it is *using*, which is the only way to catch an edit that has
+    // not been applied: every other line of this report would look correct.
+    let on_disk = config::Config::load();
+
     // The daemon answers only if it is running and speaking this protocol.
     match call_when_ready("Status", None) {
         Ok(reply) => {
@@ -894,6 +1038,16 @@ fn doctor() -> ExitCode {
                     env!("CARGO_PKG_VERSION")
                 ));
                 hint("systemctl --user restart clipnest");
+            }
+            // An older daemon has no seventh argument; an empty string means
+            // "cannot tell", which must not be reported as a mismatch.
+            let in_force = reply.child_value(6).str().unwrap_or("").to_string();
+            if !in_force.is_empty() && in_force != on_disk.config.digest() {
+                warnings += 1;
+                warn(
+                    "the daemon is still using the settings it started with; the file has changed",
+                );
+                hint("clipnest reload");
             }
         }
         Err(err) => {
@@ -943,6 +1097,22 @@ fn doctor() -> ExitCode {
     } else {
         warnings += 1;
         warn("no history database yet (it appears the first time something is copied)");
+    }
+
+    // Copies the daemon refused. This is the one failure a clipboard manager can
+    // have and stay invisible: the copy is gone, and the only trace was on the
+    // daemon's stderr. A refusal is not a broken install - history still works -
+    // so it warns and names the setting that would accept the payload.
+    if let Ok(reply) = bus_call("Refusals", None) {
+        let total = reply.child_value(0).get::<u32>().unwrap_or(0);
+        if total > 0 {
+            let breakdown = refusal_breakdown(&reply);
+            warnings += 1;
+            warn(&format!(
+                "{total} copies were too large to keep and were not recorded ({breakdown})"
+            ));
+            hint("raise max_text_mb / max_image_mb in 'clipnest config', then 'clipnest reload'");
+        }
     }
 
     // The shell extension that feeds us the clipboard. It can be installed
@@ -1000,8 +1170,14 @@ fn doctor() -> ExitCode {
     let extension_running = install::extension_enabled() && state.eq_ignore_ascii_case("active");
     if !install::extension_enabled() {
         problems += 1;
-        fail(&format!("extension {} is not in enabled-extensions", install::extension_uuid()));
-        hint(&format!("gnome-extensions enable {}", install::extension_uuid()));
+        fail(&format!(
+            "extension {} is not in enabled-extensions",
+            install::extension_uuid()
+        ));
+        hint(&format!(
+            "gnome-extensions enable {}",
+            install::extension_uuid()
+        ));
     } else if state.eq_ignore_ascii_case("active") {
         // An ACTIVE extension can still be running older files: gnome-shell only
         // rescans the extension folder when the session starts.
@@ -1190,9 +1366,7 @@ fn doctor() -> ExitCode {
                 };
                 match state {
                     paste::State::Ready => pass(&format!("auto-paste: ready ({note})")),
-                    paste::State::Asking => {
-                        complain("the portal is being asked right now", reason)
-                    }
+                    paste::State::Asking => complain("the portal is being asked right now", reason),
                     paste::State::Failed => complain(&note, reason),
                     paste::State::Idle => complain(&note, reason),
                 }
@@ -1213,9 +1387,9 @@ fn doctor() -> ExitCode {
             "paste permission: remembered in {} (mode 0600)",
             paste::token_path().display()
         )),
-        paste::TokenState::Missing => pass(
-            "paste permission: not granted yet (clipnest paste-access asks for it)",
-        ),
+        paste::TokenState::Missing => {
+            pass("paste permission: not granted yet (clipnest paste-access asks for it)")
+        }
         paste::TokenState::Exposed(mode) => {
             warnings += 1;
             warn(&format!(
@@ -1270,7 +1444,9 @@ fn doctor() -> ExitCode {
         }
         SessionState::X11 => {
             warnings += 1;
-            warn(&format!("session: {shell_version} on X11 (desktop: {desktop})"));
+            warn(&format!(
+                "session: {shell_version} on X11 (desktop: {desktop})"
+            ));
             // Said plainly because it is easy to promise more than is tested: the
             // extension still does the capturing, and the portal still needs a
             // RemoteDesktop backend for auto-paste.
@@ -1692,7 +1868,10 @@ mod tests {
     #[test]
     fn refuses_a_limit_that_makes_no_sense() {
         // `--limit 0` used to print nothing at all, without saying why.
-        assert_eq!(parse(&["--limit", "0"]).limit(50).unwrap_err(), "--limit must be at least 1, got '0'");
+        assert_eq!(
+            parse(&["--limit", "0"]).limit(50).unwrap_err(),
+            "--limit must be at least 1, got '0'"
+        );
         assert!(parse(&["--limit", "lots"]).limit(50).is_err());
         assert_eq!(parse(&[]).limit(50), Ok(50));
         // Export asks for everything by default, which is a negative limit.
@@ -1789,10 +1968,7 @@ mod tests {
             classify_session("", "tty", false, false),
             SessionState::Unknown
         );
-        assert_eq!(
-            classify_session("", "", true, true),
-            SessionState::Unknown
-        );
+        assert_eq!(classify_session("", "", true, true), SessionState::Unknown);
     }
 
     #[test]

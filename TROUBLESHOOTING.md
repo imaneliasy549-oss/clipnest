@@ -66,10 +66,35 @@ make uninstall
 
 ```bash
 clipnest config               # see effective values and the file path
-systemctl --user restart clipnest
+clipnest reload               # put them in force without restarting
 ```
 
-The daemon reads config only at startup. The extension re-reads limits from the daemon about once a minute.
+The daemon reads the settings file at startup and when it is asked to. `clipnest settings` asks for you; a hand-edited file needs `clipnest reload` (or a restart).
+
+`clipnest config` and `clipnest doctor` both compare the fingerprint of the settings the daemon is *using* with the one on disk, and say so when they differ (`the daemon is still using the settings it started with`). Before 0.9 nothing said it, so an edited file looked applied while the old limits kept applying.
+
+The extension re-reads limits from the daemon about every ten seconds.
+
+## A copy was not recorded
+
+```bash
+clipnest stats                # refused 3 (3x image-too-big)
+```
+
+A line that begins with `refused` means the clipboard offered something the daemon would not keep. The reason is counted per kind:
+
+- `text-too-big` / `image-too-big` — over `max_text_mb` / `max_image_mb`. Raise the limit (`clipnest settings`, then Apply) and `clipnest reload`.
+- `image-undecodable` — GTK could not decode the payload, so its size was unknown.
+- `capture-off` — `max_text_mb` or `max_image_mb` is `0`, which means "record none of this kind".
+- `empty` — a cancelled copy, or a payload that arrived with nothing in it.
+
+The count is per daemon run, and the journal has one line the first time each kind happens:
+
+```bash
+journalctl --user -u clipnest | grep "not recording"
+```
+
+Nothing is ever *silently* dropped: since 0.9 the extension is told `(accepted, reason)` for every push, and it logs the reason once so the same refusal does not repeat every 400 ms.
 
 ## Click copies but doesn't paste
 

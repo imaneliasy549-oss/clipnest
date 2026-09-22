@@ -8,7 +8,9 @@ use glib::variant::ToVariant;
 use gtk::{gdk, glib};
 
 use crate::db::{now_ms, Content, Item, Store};
+use crate::i18n::{self, t};
 use crate::paste::{self, Accelerator};
+use crate::search;
 
 /// The name the CLI and the shell extension call the daemon on.
 pub const BUS_NAME: &str = "dev.clipnest.Daemon";
@@ -41,10 +43,14 @@ const IFACE_XML: &str = r#"<node>
   <interface name="dev.clipnest.Daemon">
     <method name="PushText">
       <arg type="s" name="text" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+      <arg type="s" name="reason" direction="out"/>
     </method>
     <method name="PushImage">
       <arg type="s" name="mime" direction="in"/>
       <arg type="ay" name="data" direction="in"/>
+      <arg type="b" name="accepted" direction="out"/>
+      <arg type="s" name="reason" direction="out"/>
     </method>
     <method name="Toggle">
       <arg type="s" name="token" direction="in"/>
@@ -101,6 +107,14 @@ const IFACE_XML: &str = r#"<node>
       <arg type="a(ss)" name="settings" direction="out"/>
     </method>
     <method name="Refresh"/>
+    <method name="Reload">
+      <arg type="a(ss)" name="settings" direction="out"/>
+      <arg type="as" name="notes" direction="out"/>
+    </method>
+    <method name="Refusals">
+      <arg type="u" name="total" direction="out"/>
+      <arg type="a(ss)" name="breakdown" direction="out"/>
+    </method>
     <method name="DiskUsage">
       <arg type="t" name="database" direction="out"/>
       <arg type="t" name="reclaimable" direction="out"/>
@@ -112,6 +126,7 @@ const IFACE_XML: &str = r#"<node>
       <arg type="u" name="images" direction="out"/>
       <arg type="u" name="pinned" direction="out"/>
       <arg type="t" name="db_bytes" direction="out"/>
+      <arg type="s" name="settings" direction="out"/>
     </method>
   </interface>
 </node>"#;
@@ -245,10 +260,111 @@ fn decoded_bytes(texture: &gdk::Texture) -> i64 {
 /// The daemon without its panel. A clipboard change has to be recorded even
 /// when nobody has opened the panel yet, so the store lives here and the widgets
 /// are built later, the first time they are really needed.
+/// Why a clipboard payload was not recorded.
+///
+/// The extension is told about this instead of a plain "done". A copy that is
+/// dropped in silence is the one failure a clipboard manager must not have: the
+/// user has no way to tell it apart from a working one, because the only trace
+/// was a line on the daemon's stderr, inside the journal, inside a user unit
+/// nobody reads. These names cross the bus as they are - they are short, stable
+/// and meant to be printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Longer than `max_text_mb` allows.
+    TextTooBig,
+    /// Bigger than `max_image_mb` allows.
+    ImageTooBig,
+    /// GTK could not decode it, so the panel would have nothing to draw and the
+    /// dimensions would be unknown.
+    Undecodable,
+    /// `max_text_mb`/`max_image_mb` is 0 - the documented way of saying "record
+    /// none of these", which the extension cannot tell apart from a limit.
+    SwitchedOff,
+    /// An empty payload, which is what a cancelled copy looks like.
+    Empty,
+}
+
+impl Refusal {
+    /// Every reason, in the order the counters and the report use.
+    const ALL: [Refusal; 5] = [
+        Refusal::TextTooBig,
+        Refusal::ImageTooBig,
+        Refusal::Undecodable,
+        Refusal::SwitchedOff,
+        Refusal::Empty,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::TextTooBig => "text-too-big",
+            Refusal::ImageTooBig => "image-too-big",
+            Refusal::Undecodable => "image-undecodable",
+            Refusal::SwitchedOff => "capture-off",
+            Refusal::Empty => "empty",
+        }
+    }
+}
+
+/// How many payloads were refused, and why.
+///
+/// Counted rather than only logged: `clipnest stats` and the settings window are
+/// where a refusal becomes visible to the person who can do something about it.
+/// Every field is a `Cell` because all of this runs on the GTK main loop, where
+/// nothing is ever concurrent and a `&Daemon` is all the handlers have.
+struct Refusals {
+    counts: [Cell<u64>; Refusal::ALL.len()],
+    /// The reasons already written to the journal. One line per reason is
+    /// enough - the count is in `stats`, and a screenshot copied over and over
+    /// must not turn into a wall of the same sentence.
+    logged: RefCell<Vec<&'static str>>,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Refusals {
+            counts: Default::default(),
+            logged: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Refusals {
+    /// Counts one refusal and answers whether it should also be printed.
+    fn record(&self, refusal: Refusal) -> bool {
+        let slot = Refusal::ALL
+            .iter()
+            .position(|reason| *reason == refusal)
+            .unwrap_or(0);
+        self.counts[slot].set(self.counts[slot].get() + 1);
+        let mut logged = self.logged.borrow_mut();
+        if logged.contains(&refusal.as_str()) {
+            return false;
+        }
+        logged.push(refusal.as_str());
+        true
+    }
+
+    fn total(&self) -> u64 {
+        self.counts.iter().map(|count| count.get()).sum()
+    }
+
+    /// The counters as `[key, count]` pairs, zeroes left out.
+    fn breakdown(&self) -> Vec<(String, String)> {
+        Refusal::ALL
+            .iter()
+            .zip(self.counts.iter())
+            .filter(|(_, count)| count.get() > 0)
+            .map(|(reason, count)| (reason.as_str().to_string(), count.get().to_string()))
+            .collect()
+    }
+}
+
 struct Daemon {
     app: adw::Application,
     store: Rc<Store>,
     panel: RefCell<Option<Rc<Ui>>>,
+    /// Payloads the extension sent and we did not keep.
+    refusals: Refusals,
 }
 
 impl Daemon {
@@ -293,12 +409,45 @@ impl Daemon {
             panel.dirty.set(false);
         }
     }
+
+    /// Counts a refusal, writes the first one of each kind to the journal, and
+    /// hands the reason back so it can travel to whoever asked.
+    fn refuse(&self, refusal: Refusal, what: &str) -> Refusal {
+        if self.refusals.record(refusal) {
+            eprintln!(
+                "clipnest: not recording {what}; 'clipnest stats' counts these and \
+                 'clipnest config' shows the limits"
+            );
+        }
+        refusal
+    }
+
+    /// Re-reads the settings file and puts the new limits to work at once.
+    ///
+    /// Returns what the file now says and every line that could not be
+    /// understood, so a caller that just wrote the file can show the same
+    /// complaints `clipnest config` would.
+    fn reload_config(&self) -> (Vec<(String, String)>, Vec<String>) {
+        let loaded = crate::config::Config::load();
+        let settings = loaded
+            .config
+            .rows()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        // Trimming here is what makes a lowered limit take effect now rather than
+        // at the next copy: the daemon may have been running for days.
+        match self.store.set_config(loaded.config) {
+            Ok(dropped) if dropped > 0 => self.refresh_panel_now(),
+            Ok(_) => {}
+            Err(err) => eprintln!("clipnest: cannot apply the new settings: {err}"),
+        }
+        (settings, loaded.notes)
+    }
 }
 
 pub fn run() {
-    let app = adw::Application::builder()
-        .application_id(APP_ID)
-        .build();
+    let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_startup(|app| {
         // systemd owns this process, so the daemon must not disappear just
         // because no panel was ever built. `hold` returns a guard that releases
@@ -325,10 +474,15 @@ fn setup_startup(app: &adw::Application) {
         }
     };
 
+    // The language before anything is written: every message below, and every
+    // widget in the panel, reads it when it is drawn.
+    i18n::set(i18n::resolve(store.config().language));
+
     let daemon = Rc::new(Daemon {
         app: app.clone(),
         store: Rc::new(store),
         panel: RefCell::new(None),
+        refusals: Refusals::default(),
     });
     register_dbus(&daemon);
 }
@@ -351,8 +505,13 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
+    // One switch for the whole panel: every widget added to this window follows
+    // the interface direction, so the search box, the rows and the hint all turn
+    // together instead of leaving the layout half-mirrored.
+    window_direction();
+
     let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some("Search clipboard history"));
+    search.set_placeholder_text(Some(t("Search the history")));
     search.add_css_class("clipnest-search");
 
     let list = gtk::ListBox::new();
@@ -392,9 +551,9 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     window.set_hide_on_close(true);
 
     let menu = gio::Menu::new();
-    menu.append(Some("Copy"), Some("win.copy"));
-    menu.append(Some("Pin / unpin"), Some("win.pin"));
-    menu.append(Some("Delete"), Some("win.delete"));
+    menu.append(Some(t("Copy")), Some("win.copy"));
+    menu.append(Some(t("Pin / unpin")), Some("win.pin"));
+    menu.append(Some(t("Delete")), Some("win.delete"));
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
 
     let ui = Rc::new(Ui {
@@ -515,17 +674,26 @@ fn register_dbus(daemon: &Rc<Daemon>) {
         .method_call(
             move |_conn, _sender, _path, _iface, method, params, invocation| {
                 match method {
+                    // Both of these answer `(accepted, reason)`. An extension
+                    // from an older build ignores the reply and behaves exactly
+                    // as it did; a newer one prints the reason instead of
+                    // assuming the copy landed.
                     "PushText" => {
-                        if let Some(text) = params.child_value(0).str() {
-                            store_text(&daemon, text);
-                        }
-                        invocation.return_value(None);
+                        let outcome = match params.child_value(0).str() {
+                            Some(text) => store_text(&daemon, text),
+                            None => Err(daemon.refuse(Refusal::Empty, "an unreadable text")),
+                        };
+                        invocation.return_value(Some(
+                            &(outcome.is_ok(), reason_text(&outcome)).to_variant(),
+                        ));
                     }
                     "PushImage" => {
                         let mime = params.child_value(0).str().unwrap_or("").to_string();
                         let data = params.child_value(1).data_as_bytes().to_vec();
-                        store_image(&daemon, &mime, data);
-                        invocation.return_value(None);
+                        let outcome = store_image(&daemon, &mime, data);
+                        invocation.return_value(Some(
+                            &(outcome.is_ok(), reason_text(&outcome)).to_variant(),
+                        ));
                     }
                     "Toggle" => {
                         let token = params.child_value(0).str().unwrap_or("").to_string();
@@ -552,7 +720,9 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                     "Search" => {
                         let needle = params.child_value(0).str().unwrap_or("").to_string();
                         let limit = panel_limit(&params.child_value(1));
-                        let items = daemon.store.list(&needle, limit).unwrap_or_default();
+                        // The signature is unchanged, and deliberately so: the
+                        // ranking got better, the protocol did not move.
+                        let items = daemon.store.search(&needle, limit).unwrap_or_default();
                         invocation.return_value(Some(&(rows_of(&items),).to_variant()));
                     }
                     "GetItem" => {
@@ -667,6 +837,23 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                         daemon.refresh_panel_now();
                         invocation.return_value(None);
                     }
+                    // The settings window and `clipnest reload` come through
+                    // here. Without it an edited setting would look saved and
+                    // change nothing until the service was restarted, which is
+                    // the kind of quiet wrong this project refuses to ship.
+                    "Reload" => {
+                        let (settings, notes) = daemon.reload_config();
+                        invocation.return_value(Some(&(settings, notes).to_variant()));
+                    }
+                    // Copies that arrived and were not kept, counted per reason.
+                    // A method of its own rather than more out-arguments on
+                    // `Status`: an older CLI keeps working untouched.
+                    "Refusals" => {
+                        invocation.return_value(Some(
+                            &(daemon.refusals.total() as u32, daemon.refusals.breakdown())
+                                .to_variant(),
+                        ));
+                    }
                     "DiskUsage" => {
                         let database = daemon.store.disk_bytes().max(0) as u64;
                         let reclaimable = daemon.store.reclaimable_bytes().max(0) as u64;
@@ -691,8 +878,20 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                              panel {panel}, db {}",
                             human_bytes(db_bytes as i64)
                         );
+                        // The digest of the settings this process is actually
+                        // using, so the CLI can say "the file changed, I did
+                        // not" instead of letting a stale daemon look current.
+                        let settings = daemon.store.config().digest();
                         invocation.return_value(Some(
-                            &(summary, version, total as u32, images as u32, pinned as u32, db_bytes)
+                            &(
+                                summary,
+                                version,
+                                total as u32,
+                                images as u32,
+                                pinned as u32,
+                                db_bytes,
+                                settings,
+                            )
                                 .to_variant(),
                         ));
                     }
@@ -720,6 +919,15 @@ fn register_dbus(daemon: &Rc<Daemon>) {
             eprintln!("clipnest: cannot export {INTERFACE}: {err}");
             std::process::exit(1);
         }
+    }
+}
+
+/// The reason half of a `PushText`/`PushImage` reply: empty when the payload
+/// was kept, so the common case needs no branch on the other side.
+fn reason_text(outcome: &Result<(), Refusal>) -> String {
+    match outcome {
+        Ok(()) => String::new(),
+        Err(reason) => reason.as_str().to_string(),
     }
 }
 
@@ -772,41 +980,60 @@ fn panel_limit(value: &glib::Variant) -> i64 {
     value.get::<u32>().unwrap_or(50).clamp(1, 1000) as i64
 }
 
-fn store_text(daemon: &Daemon, text: &str) {
-    let config = daemon.store.config().clone();
-    if text.is_empty() || !config.takes_text() {
-        return;
+/// Records one copy of text, or says why it was not recorded.
+///
+/// The answer is part of the D-Bus reply rather than a line on stderr: the
+/// caller is the one that can tell the user, and a refusal the caller cannot see
+/// is a copy that disappeared without a trace.
+fn store_text(daemon: &Daemon, text: &str) -> Result<(), Refusal> {
+    let config = daemon.store.config();
+    if text.is_empty() {
+        return Err(daemon.refuse(Refusal::Empty, "an empty text"));
+    }
+    if !config.takes_text() {
+        return Err(daemon.refuse(Refusal::SwitchedOff, "text capture is off"));
     }
     if text.len() as i64 > config.max_text_bytes {
-        eprintln!(
-            "clipnest: ignoring a {} text (limit {})",
-            human_bytes(text.len() as i64),
-            human_bytes(config.max_text_bytes)
-        );
-        return;
+        return Err(daemon.refuse(
+            Refusal::TextTooBig,
+            &format!(
+                "a {} text (limit {})",
+                human_bytes(text.len() as i64),
+                human_bytes(config.max_text_bytes)
+            ),
+        ));
     }
     daemon.store.push(&Content::Text(text.to_string())).ok();
     daemon.refresh_panel();
+    Ok(())
 }
 
-fn store_image(daemon: &Daemon, mime: &str, data: Vec<u8>) {
-    let config = daemon.store.config().clone();
-    if data.is_empty() || !config.takes_images() {
-        return;
+/// Records one copy of an image, or says why it was not recorded.
+fn store_image(daemon: &Daemon, mime: &str, data: Vec<u8>) -> Result<(), Refusal> {
+    let config = daemon.store.config();
+    if data.is_empty() {
+        return Err(daemon.refuse(Refusal::Empty, "an empty image"));
+    }
+    if !config.takes_images() {
+        return Err(daemon.refuse(Refusal::SwitchedOff, "image capture is off"));
     }
     if data.len() as i64 > config.max_image_bytes {
-        eprintln!(
-            "clipnest: ignoring a {} image (limit {})",
-            human_bytes(data.len() as i64),
-            human_bytes(config.max_image_bytes)
-        );
-        return;
+        return Err(daemon.refuse(
+            Refusal::ImageTooBig,
+            &format!(
+                "a {} image (limit {})",
+                human_bytes(data.len() as i64),
+                human_bytes(config.max_image_bytes)
+            ),
+        ));
     }
     // Decoding once here both validates the payload and gives us the size the
     // panel needs, without re-decoding it on every rebuild.
     let Some((width, height)) = image_size(&data) else {
-        eprintln!("clipnest: cannot decode the {mime} image, ignoring it");
-        return;
+        return Err(daemon.refuse(
+            Refusal::Undecodable,
+            &format!("a {mime} image that GTK cannot decode"),
+        ));
     };
     let mime = if mime.is_empty() {
         "image/png".to_string()
@@ -821,6 +1048,7 @@ fn store_image(daemon: &Daemon, mime: &str, data: Vec<u8>) {
     };
     daemon.store.push(&image).ok();
     daemon.refresh_panel();
+    Ok(())
 }
 
 /// The size of an encoded image, or `None` when it cannot be decoded.
@@ -1068,12 +1296,16 @@ fn paste_when_focused(ui: &Rc<Ui>, accel: Accelerator) {
 /// The line under the list: the keys, and - when it matters - why picking an
 /// entry will only copy it.
 fn set_hint(hint: &gtk::Label, store: &Store) {
-    let keys = "del remove    ctrl+p pin    esc close";
+    let keys = t("Press Ctrl+P to pin, Delete to remove, Esc to close");
     let label = match store.config().paste_key.as_ref() {
-        None => format!("\u{21b5} copy    {keys}"),
-        Some(_) if paste::status().ready() => format!("\u{21b5} copy & paste    {keys}"),
+        None => format!("\u{21b5} {}    {keys}", t("Copy")),
+        Some(_) if paste::status().ready() => {
+            format!("\u{21b5} {}    {keys}", t("Copy and paste it"))
+        }
         Some(_) => format!(
-            "\u{21b5} copy \u{00b7} paste needs permission: clipnest paste-access    {keys}"
+            "\u{21b5} {} \u{00b7} {}    {keys}",
+            t("Copy"),
+            t("paste needs permission: clipnest paste-access")
         ),
     };
     hint.set_text(&label);
@@ -1155,14 +1387,16 @@ fn rebuild(ui: &Rc<Ui>, query: &str) {
     ui.textures.borrow_mut().clear();
 
     let limit = ui.store.config().panel_limit;
-    let items = ui.store.list(query, limit).unwrap_or_default();
+    // `search` with an empty needle is the plain history, so the panel never has
+    // to decide between two code paths: one call behaves like the other.
+    let items = ui.store.search(query, limit).unwrap_or_default();
     let mut pictures = Vec::new();
 
     if items.is_empty() {
         let message = if query.trim().is_empty() {
-            "Clipboard history is empty"
+            t("Clipboard history is empty")
         } else {
-            "No matches"
+            t("No matches")
         };
         let label = gtk::Label::new(Some(message));
         label.add_css_class("clipnest-empty");
@@ -1173,7 +1407,7 @@ fn rebuild(ui: &Rc<Ui>, query: &str) {
         ui.list.append(&row);
     } else {
         for item in &items {
-            let (row, picture) = build_row(ui, item);
+            let (row, picture) = build_row(ui, item, query);
             ui.list.append(&row);
             pictures.push(picture);
         }
@@ -1188,7 +1422,7 @@ fn rebuild(ui: &Rc<Ui>, query: &str) {
     paint_visible_images(ui);
 }
 
-fn build_row(ui: &Rc<Ui>, item: &Item) -> (gtk::ListBoxRow, Option<gtk::Picture>) {
+fn build_row(ui: &Rc<Ui>, item: &Item, query: &str) -> (gtk::ListBoxRow, Option<gtk::Picture>) {
     let row = gtk::ListBoxRow::new();
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     content.set_margin_top(7);
@@ -1205,14 +1439,25 @@ fn build_row(ui: &Rc<Ui>, item: &Item) -> (gtk::ListBoxRow, Option<gtk::Picture>
         content.append(&thumb);
         picture = Some(thumb);
 
-        let format = item.mime.as_deref().map(mime_label).unwrap_or("image");
+        let format = item.mime.as_deref().map(mime_label).unwrap_or(t("image"));
         let meta = gtk::Label::new(Some(&format!("{}  \u{00b7}  {format}", item.preview())));
         meta.set_xalign(0.0);
         meta.set_hexpand(true);
         meta.add_css_class("clipnest-meta");
         content.append(&meta);
     } else {
-        let label = gtk::Label::new(Some(&item.preview()));
+        // What matched is shown in bold, so a fuzzy result does not look like a
+        // wrong one: the panel is honest about *why* an entry is in the list.
+        //
+        // The ranges are computed on the text that is actually drawn, not on the
+        // stored snippet: `preview` cuts the first line short, so ranges taken
+        // from the snippet would bold the wrong characters - or, worse, refuse
+        // the whole label as unbalanced markup. An entry kept because of a match
+        // past the visible part simply shows no bold, which is true.
+        let display = item.preview();
+        let marked = search::markup(&display, &search::highlight_ranges(&display, query));
+        let label = gtk::Label::new(None);
+        label.set_markup(&marked);
         label.set_xalign(0.0);
         label.set_hexpand(true);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1233,9 +1478,9 @@ fn build_row(ui: &Rc<Ui>, item: &Item) -> (gtk::ListBoxRow, Option<gtk::Picture>
     pin.set_valign(gtk::Align::Center);
     if item.pinned {
         pin.add_css_class("pinned");
-        pin.set_tooltip_text(Some("Unpin this entry (Ctrl+P)"));
+        pin.set_tooltip_text(Some(t("Unpin this entry (Ctrl+P)")));
     } else {
-        pin.set_tooltip_text(Some("Pin this entry (Ctrl+P)"));
+        pin.set_tooltip_text(Some(t("Pin this entry (Ctrl+P)")));
     }
     {
         let ui = ui.clone();
@@ -1258,12 +1503,29 @@ fn build_row(ui: &Rc<Ui>, item: &Item) -> (gtk::ListBoxRow, Option<gtk::Picture>
     row.add_controller(click);
 
     row.set_tooltip_text(Some(&format!(
-        "copied {}  \u{00b7}  last used {}",
+        "{} {}  \u{00b7}  {} {}",
+        t("copied"),
         relative_time(item.created_at),
+        t("last used"),
         relative_time(item.last_used_at)
     )));
     row.set_child(Some(&content));
     (row, picture)
+}
+
+/// Turns the whole application right to left when the interface is in a
+/// right-to-left language.
+///
+/// Set once, on the display, rather than per widget: GTK propagates it down, and
+/// a half-mirrored panel (an RTL label inside an LTR row) is worse than either
+/// direction on its own. Setting it back to the default on an LTR language keeps
+/// the two paths identical, so nothing about the LTR layout changes.
+fn window_direction() {
+    gtk::Widget::set_default_direction(if i18n::is_rtl() {
+        gtk::TextDirection::Rtl
+    } else {
+        gtk::TextDirection::Ltr
+    });
 }
 
 fn mime_label(mime: &str) -> &str {
@@ -1292,7 +1554,8 @@ fn open_menu(ui: &Rc<Ui>, id: i64, x: f64, y: f64) {
         ui.popover.unparent();
     }
     ui.popover.set_parent(&row);
-    ui.popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    ui.popover
+        .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
     ui.popover.popup();
 }
 
@@ -1352,7 +1615,9 @@ fn paint_visible_images(ui: &Rc<Ui>) {
 fn relative_time(then_ms: i64) -> String {
     let delta = (now_ms() - then_ms).max(0) / 1000;
     match delta {
-        0..=59 => "now".to_string(),
+        // The units below are single letters, which read the same in either
+        // language; only the word is translated.
+        0..=59 => t("now").to_string(),
         60..=3599 => format!("{}m", delta / 60),
         3600..=86399 => format!("{}h", delta / 3600),
         86400..=2_591_999 => format!("{}d", delta / 86400),
@@ -1453,4 +1718,3 @@ mod tests {
         assert_eq!(cache.bytes, 30);
     }
 }
-

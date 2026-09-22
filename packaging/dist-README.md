@@ -52,12 +52,14 @@ dependencies out of the binary itself.
 
 ```console
 $ dpkg-deb -f ubuntu-*/clipnest_*.deb Depends
-libadwaita-1-0 (>= 1.0.1), libc6 (>= 2.39), libglib2.0-0t64 (>= 2.54.0),
+libadwaita-1-0 (>= 1.4~beta), libc6 (>= 2.39), libglib2.0-0t64 (>= 2.54.0),
 libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.7.2), libsqlite3-0 (>= 3.5.9)
 ```
 
-That means glibc 2.39, GTK 4.8 and libadwaita 1.0.1 as the floor, plus GNOME 45
-for the shell extension. In practice:
+That means glibc 2.39, GTK 4.8 and libadwaita 1.4 as the floor, plus GNOME 45
+for the shell extension. (libadwaita 1.4 is what GNOME 45 ships, and the settings
+window is built from `AdwSpinRow`/`AdwEntryRow`/`AdwToolbarView`, which arrived
+in it.) In practice:
 
 | System | Works? |
 | --- | --- |
@@ -66,7 +68,7 @@ for the shell extension. In practice:
 | Fedora 40+ / openSUSE Tumbleweed | ✅ the RPM, or the tarball |
 | Arch / CachyOS | ✅ the PKGBUILD, or the tarball |
 | Debian 12 bookworm (GNOME 43) | ❌ GNOME too old for the extension |
-| **Ubuntu 22.04 LTS (GNOME 42, GTK 4.6)** | ❌ **not supported, and not a packaging problem**: GNOME 42 ships GTK 4.6 while this needs 4.8, and the extension is written for GNOME 45+. No build of this project can run there — see `ubuntu-22.04-amd64/README.md`. |
+| **Ubuntu 22.04 LTS (GNOME 42, GTK 4.6, libadwaita 1.1)** | ❌ **not supported, and not a packaging problem**: GNOME 42 ships GTK 4.6 while this needs 4.8, its libadwaita is older than the 1.4 the settings window needs, and the extension is written for GNOME 45+. No build of this project can run there — see `ubuntu-22.04-amd64/README.md`. |
 
 A package built on a *newer* distribution than the one you run can refuse to
 install even when nothing in the list above is wrong, because the build host's

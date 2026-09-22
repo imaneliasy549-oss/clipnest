@@ -83,7 +83,7 @@ git init -b main
 git add .
 git status --short          # یک نگاه: نباید target/ یا dist/ یا *.deb بین‌شان باشد
 
-git commit -m "ClipNest 0.8.0: clipboard history for GNOME on Wayland"
+git commit -m "ClipNest 0.9.0: clipboard history for GNOME on Wayland"
 
 # یکی از این دو؛ اولی با کلید SSH، دومی با توکن (Settings → Developer settings →
 # Personal access tokens → Fine-grained: دسترسی Contents روی همین مخزن)
@@ -92,9 +92,9 @@ git remote add origin https://github.com/<account>/clipnest.git
 
 git remote -v               # ببین آدرس درست است
 
-git tag -a v0.8.0 -m "ClipNest 0.8.0"
+git tag -a v0.9.0 -m "ClipNest 0.9.0"
 git push -u origin main
-git push origin v0.8.0      # همین push ورک‌فلوی انتشار را راه می‌اندازد (بخش ۴)
+git push origin v0.9.0      # همین push ورک‌فلوی انتشار را راه می‌اندازد (بخش ۴)
 ```
 
 اگر احراز هویت قبلاً یک‌بار انجام شده باشد (`git config --global user.name/email` و
@@ -103,7 +103,7 @@ git push origin v0.8.0      # همین push ورک‌فلوی انتشار را 
 
 **۳. نتیجه را ببین.** صفحهٔ `Actions` مخزن: ورک‌فلوی `CI` روی `main` (clippy + تست‌ها
 روی `ubuntu-24.04`، به‌علاوهٔ یک شاخهٔ arm64 که فقط در مخزن عمومی وجود دارد) و ورک‌فلوی
-`Release` روی تگ `v0.8.0` که بسته‌ها را می‌سازد و به Releases می‌چسباند.
+`Release` روی تگ `v0.9.0` که بسته‌ها را می‌سازد و به Releases می‌چسباند.
 
 > اگر فقط سورس را می‌خواهی و بسته نمی‌خواهی، تگ را نزن؛ `push` کردن `main` کافی است
 > و `Release` بدون تگ اجرا نمی‌شود.
@@ -221,9 +221,9 @@ bash packaging/tests/install-smoke.sh dist/ubuntu-*/clipnest_*.deb
 
 ```bash
 make check && make dist                     # قبل از تگ، همین‌جا تست و ساخت
-git add -A && git commit -m "ClipNest 0.8.0"
-git tag -a v0.8.0 -m "ClipNest 0.8.0"
-git push origin main && git push origin v0.8.0
+git add -A && git commit -m "ClipNest 0.9.0"
+git tag -a v0.9.0 -m "ClipNest 0.9.0"
+git push origin main && git push origin v0.9.0
 ```
 
 3. ورک‌فلوی `Release` با دیدن تگ `v*` این‌ها را می‌سازد و به همان تگ می‌چسباند:
@@ -250,10 +250,10 @@ git push origin main && git push origin v0.8.0
 وقتی CI هم همان‌ها را می‌سازد:
 
 ```bash
-gh release view v0.8.0                 # اگر نبود:
-gh release create v0.8.0 --title "ClipNest 0.8.0" --generate-notes
+gh release view v0.9.0                 # اگر نبود:
+gh release create v0.9.0 --title "ClipNest 0.9.0" --generate-notes
 
-gh release upload v0.8.0 dist/ubuntu-24.04-amd64/*.deb \
+gh release upload v0.9.0 dist/ubuntu-24.04-amd64/*.deb \
                           dist/tarball/*.tar.gz \
                           dist/source/*.tar.gz \
                           dist/SHA256SUMS

@@ -85,7 +85,8 @@ pub fn export(store: &Store, dir: &Path, limit: i64, force: bool) -> Result<Summ
             dir.display()
         ));
     }
-    std::fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
 
     let items = store
         .list("", limit)
@@ -230,7 +231,10 @@ pub fn import(store: &Store, dir: &Path) -> Result<Summary, String> {
                 // decoded could never be pasted, so it is not worth keeping.
                 let Some((width, height)) = crate::app::image_size(&data) else {
                     summary.skipped += 1;
-                    summary.note(format!("{} is not an image this build can decode", entry.file));
+                    summary.note(format!(
+                        "{} is not an image this build can decode",
+                        entry.file
+                    ));
                     continue;
                 };
                 let mime = if entry.mime.is_empty() {
@@ -247,7 +251,11 @@ pub fn import(store: &Store, dir: &Path) -> Result<Summary, String> {
             }
         };
         let now = now_ms();
-        let created_at = if entry.created_at > 0 { entry.created_at } else { now };
+        let created_at = if entry.created_at > 0 {
+            entry.created_at
+        } else {
+            now
+        };
         let last_used_at = if entry.last_used_at > 0 {
             entry.last_used_at
         } else {
@@ -335,7 +343,10 @@ fn parse_index(text: &str, summary: &mut Summary) -> Vec<Entry> {
             pinned: number_at(3).unwrap_or(0) != 0,
             created_at: number_at(4).unwrap_or(0),
             last_used_at: number_at(5).unwrap_or(0),
-            mime: fields.get(8).map(|value| value.trim().to_string()).unwrap_or_default(),
+            mime: fields
+                .get(8)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default(),
         });
     }
     entries
@@ -345,7 +356,8 @@ fn parse_index(text: &str, summary: &mut Summary) -> Vec<Entry> {
 /// numbering an export used keeps the order. Text and image are told apart by
 /// their content, not by their name.
 fn scan_directory(dir: &Path, summary: &mut Summary) -> Result<Vec<Entry>, String> {
-    let read = std::fs::read_dir(dir).map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+    let read =
+        std::fs::read_dir(dir).map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
     let mut files: Vec<PathBuf> = Vec::new();
     for item in read.filter_map(|entry| entry.ok()) {
         // `file_type` from the directory listing does not follow a link, which
@@ -412,8 +424,7 @@ fn safe_entry_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
         ));
     }
     let path = dir.join(name);
-    let metadata = std::fs::symlink_metadata(&path)
-        .map_err(|_| format!("'{name}' is missing"))?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| format!("'{name}' is missing"))?;
     if metadata.file_type().is_symlink() {
         return Err(format!(
             "'{name}' is a symbolic link, which a backup never contains"
@@ -581,13 +592,23 @@ mod tests {
         let target = store();
         let first = import(&target, &dir).unwrap();
         assert_eq!(first.entries(), 2);
-        let times: Vec<i64> = target.list("", -1).unwrap().iter().map(|i| i.last_used_at).collect();
+        let times: Vec<i64> = target
+            .list("", -1)
+            .unwrap()
+            .iter()
+            .map(|i| i.last_used_at)
+            .collect();
 
         let second = import(&target, &dir).unwrap();
         assert_eq!(second.entries(), 0);
         assert_eq!(second.duplicates, 2);
         assert_eq!(target.stats().unwrap().0, 2);
-        let after: Vec<i64> = target.list("", -1).unwrap().iter().map(|i| i.last_used_at).collect();
+        let after: Vec<i64> = target
+            .list("", -1)
+            .unwrap()
+            .iter()
+            .map(|i| i.last_used_at)
+            .collect();
         assert_eq!(times, after, "a second import must not move rows around");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -619,7 +640,10 @@ mod tests {
         // version was mentioned.
         assert_eq!(summary.skipped, 4);
         assert!(
-            summary.notes.iter().any(|note| note.contains("unknown format version")),
+            summary
+                .notes
+                .iter()
+                .any(|note| note.contains("unknown format version")),
             "{:?}",
             summary.notes
         );
@@ -684,11 +708,17 @@ mod tests {
 
         let target = store();
         let summary = import(&target, &dir).unwrap();
-        assert_eq!(summary.text, 0, "an entry from outside the backup was imported");
+        assert_eq!(
+            summary.text, 0,
+            "an entry from outside the backup was imported"
+        );
         assert_eq!(summary.skipped, 1);
         assert_eq!(target.list("", -1).unwrap().len(), 0);
         assert!(
-            summary.notes.iter().any(|note| note.contains("plain file name")),
+            summary
+                .notes
+                .iter()
+                .any(|note| note.contains("plain file name")),
             "the refusal should say what was wrong: {:?}",
             summary.notes
         );

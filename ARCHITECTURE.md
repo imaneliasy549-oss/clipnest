@@ -62,3 +62,38 @@ panel hides  ──►  focus returns  ──►  Portal RemoteDesktop  ──�
 3. Keys go via `NotifyKeyboardKeysym`: `Control` down, `v`, `v` up, `Control` up — with 4 ms between them, because a modifier that arrives at the same time as its key is not always applied first.
 
 The portal grant is keyboard-only (`types=keyboard`): no screen capture, no mouse. The panel always writes to both `CLIPBOARD` and `PRIMARY`, so middle-click paste works too.
+
+## The push contract
+
+`PushText` and `PushImage` answer `(accepted, reason)`. That is the only place where a copy can fail without the user noticing, so the answer travels back instead of staying on the daemon's stderr:
+
+| reason | what happened |
+| --- | --- |
+| `text-too-big` / `image-too-big` | over `max_text_mb` / `max_image_mb` |
+| `image-undecodable` | GTK could not decode it, so the panel would have nothing to draw |
+| `capture-off` | that kind of capture is switched off (`max_*_mb = 0`) |
+| `empty` | a cancelled copy |
+
+Both sides have to be able to be older than the other. An extension from before 0.9 ignores the extra out-arguments and behaves exactly as it did; a 0.9 extension reading a reply from an older daemon treats "no answer" as "kept", because inventing a refusal would be worse than missing one. The refusal is **not** retried: the fingerprint guard (`_lastKey`) is what stops the same clipboard content from being read and sent again every 400 ms, and clearing it on a refusal would mean transferring an oversized screenshot forever.
+
+Counters live in the daemon (`Refusals`, additive method) and reach the user through `clipnest stats`, `doctor` and the settings window. The journal gets one line per kind.
+
+## Search
+
+Folding happens in Rust, in `src/search.rs`, not in SQL. There is no normalized column and no migration, because the alternative would be a schema change and a backfill for a feature whose cost is a few milliseconds: a `LIKE` over the whole table is still what finds an exact word, and the folded pass runs over a bounded window (2000 newest rows plus every pinned one, either pass ranked the same way).
+
+The scoring has one property worth keeping: a literal match always beats a scattered one. The two live in disjoint bands (`LITERAL_FLOOR` = 500, scattered matches reach at most 400), so no penalty for a long entry can push a real match below a guess. Inside a band the order is: earlier match first, shorter entry first, word boundary before mid-word, and ties broken by `last_used_at`.
+
+Highlighting is computed on the text that is actually drawn, and the ranges are mapped back through the fold (the folded copy has no harakat and no non-joiners in it, so the two index spaces differ). The text is escaped before Pango markup is added: a copied `<b>` stays a copied `<b>`.
+
+## Settings and live reload
+
+`~/.config/clipnest/config.ini` is the single source of truth; the settings window writes it through `Config::save_preserving`, which replaces values in place and leaves comments, blank lines, unknown lines and key order alone (atomic write: temporary file, then rename).
+
+The daemon keeps its `Config` in a `RefCell` inside the `Store`, which is shared as an `Rc` by the panel and the D-Bus handlers - so there is no `&mut` to swap settings through, and a short borrow is all any caller needs. `Reload` re-reads the file, installs the new limits, trims what they no longer allow (a lowered limit takes effect now, not at the next copy) and answers with the settings and any unreadable lines.
+
+`Status` also reports a fingerprint of the settings *in force*. That is what lets the CLI tell "the file says 30" from "the daemon is doing 30" and say so, which is the difference between a setting that looks applied and a setting that is.
+
+## Right-to-left
+
+The language is resolved once at startup (settings first, then `LC_ALL`/`LC_MESSAGES`/`LANG`) and stored in a process-wide atomic so `t()` needs no argument. `fa` sets `gtk::TextDirection::Rtl` on the default direction before any widget exists - once for the whole application, because a half-mirrored panel is worse than either direction on its own. The translation table is keyed by the English sentence, so a string nobody has translated yet reads as correct English instead of showing a key name.

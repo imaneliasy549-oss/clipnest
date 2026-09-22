@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5,11 +7,22 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
+use crate::search;
 
 /// Bumped whenever the table layout changes; see `migrate`.
 pub const SCHEMA_VERSION: i64 = 2;
 /// How much text is loaded for a cheap list preview.
 const SNIPPET_CHARS: i64 = 400;
+
+/// How many recent entries a folded search reads and scores.
+///
+/// The folding and the scoring happen in this process (see `search`), so the work
+/// is proportional to what is read here. Two thousand rows of at most
+/// `SNIPPET_CHARS` characters is a couple of megabytes in the worst case and a
+/// few milliseconds in practice, and `max_items` defaults to 300 - the window
+/// only matters to somebody who raised it a lot, and for them an exact word is
+/// still found by the database's own comparison, which has no window at all.
+const SEARCH_WINDOW: i64 = 2000;
 
 const CREATE_ITEMS: &str = "
     CREATE TABLE IF NOT EXISTS items (
@@ -115,7 +128,13 @@ pub struct Store {
     conn: Connection,
     /// The limits in force. Every trimming decision reads them, so a settings
     /// file can change the history size without recompiling anything.
-    config: Config,
+    ///
+    /// Behind a `RefCell` because the daemon outlives the settings it started
+    /// with: `clipnest reload` and the settings window replace them while the
+    /// history is open, and a `Store` is handed around as an `Rc`, so there is
+    /// no `&mut` to swap them through. Nothing here awaits or re-enters, so a
+    /// short borrow is all any caller needs.
+    config: RefCell<Config>,
     /// Where the database lives, so disk usage can include the `-wal` and `-shm`
     /// sidecars. `None` for an in-memory database, which the tests use.
     path: Option<PathBuf>,
@@ -147,8 +166,22 @@ impl Store {
     }
 
     /// The settings in force.
-    pub fn config(&self) -> &Config {
-        &self.config
+    ///
+    /// Cloned out instead of borrowed: callers ask for this while other code may
+    /// hold the borrow, and a `Config` is eight numbers plus an accelerator.
+    pub fn config(&self) -> Config {
+        self.config.borrow().clone()
+    }
+
+    /// Installs new settings and applies them to what is already stored.
+    ///
+    /// The trimming is the point: raising `max_image_mb` should not need a
+    /// restart, and lowering it should not leave a history that is over the new
+    /// limit until the next copy happens to arrive. Answers with the number of
+    /// entries the new limits dropped.
+    pub fn set_config(&self, config: Config) -> rusqlite::Result<usize> {
+        *self.config.borrow_mut() = config;
+        self.trim()
     }
 
     /// Read-only handle used by the CLI when the daemon is not running.
@@ -171,7 +204,7 @@ impl Store {
                 conn.execute_batch("PRAGMA busy_timeout=5000;")?;
                 Ok(Self {
                     conn,
-                    config,
+                    config: RefCell::new(config),
                     path: Some(path.to_path_buf()),
                 })
             }
@@ -181,7 +214,7 @@ impl Store {
                 conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")?;
                 Ok(Self {
                     conn,
-                    config,
+                    config: RefCell::new(config),
                     path: Some(path.to_path_buf()),
                 })
             }
@@ -219,10 +252,17 @@ impl Store {
              PRAGMA auto_vacuum=INCREMENTAL;
              PRAGMA busy_timeout=5000;",
         )?;
-        migrate(&conn, if path.as_os_str().is_empty() { None } else { Some(path) })?;
+        migrate(
+            &conn,
+            if path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(path)
+            },
+        )?;
         Ok(Self {
             conn,
-            config,
+            config: RefCell::new(config),
             path: None,
         })
     }
@@ -316,9 +356,7 @@ impl Store {
     fn has_id(&self, id: i64) -> rusqlite::Result<bool> {
         Ok(self
             .conn
-            .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |_| {
-                Ok(())
-            })
+            .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |_| Ok(()))
             .optional()?
             .is_some())
     }
@@ -348,11 +386,97 @@ impl Store {
         )
     }
 
+    /// The entries that match `needle`, best first.
+    ///
+    /// An empty needle is not a search: it is the plain history, in the order the
+    /// panel and `clipnest list` already show it, pinned entries on top.
+    ///
+    /// Two passes, on purpose:
+    ///
+    /// - the database's own comparison, which sees the whole entry and is not
+    ///   limited to a window - so an entry remembered by an exact word is found
+    ///   however old it is;
+    /// - the pinned entries plus the newest `SEARCH_WINDOW` rows, scored on their
+    ///   folded text, which is what catches `كتاب` typed against `کتاب` stored,
+    ///   missing short vowels, and a half-remembered spelling.
+    ///
+    /// A row found by either pass is ranked the same way, so the two cannot
+    /// disagree about the order.
+    pub fn search(&self, needle: &str, limit: i64) -> rusqlite::Result<Vec<Item>> {
+        let needle = needle.trim();
+        if needle.is_empty() {
+            return self.list("", limit);
+        }
+
+        let mut candidates = self.query_items(
+            "SELECT id, kind, substr(coalesce(text, ''), 1, ?3), length(coalesce(text, '')),
+                    mime, width, height, pinned, created_at, last_used_at
+             FROM items
+             WHERE kind = 'text' AND text LIKE '%' || ?1 || '%' ESCAPE '\\'
+             ORDER BY last_used_at DESC, id DESC
+             LIMIT ?2",
+            params![escape_like(needle), SEARCH_WINDOW, SNIPPET_CHARS],
+        )?;
+        // Which of them the database matched, so a match past the end of the
+        // preview keeps its place instead of looking like a row that scored zero.
+        let literal: HashSet<i64> = candidates.iter().map(|item| item.id).collect();
+        let mut seen = literal.clone();
+
+        for item in self.query_items(
+            "SELECT id, kind, substr(coalesce(text, ''), 1, ?2), length(coalesce(text, '')),
+                    mime, width, height, pinned, created_at, last_used_at
+             FROM items
+             WHERE pinned = 1 OR id IN (
+                 SELECT id FROM items WHERE pinned = 0
+                 ORDER BY last_used_at DESC, id DESC LIMIT ?1
+             )
+             ORDER BY pinned DESC, last_used_at DESC, id DESC",
+            params![SEARCH_WINDOW, SNIPPET_CHARS],
+        )? {
+            if seen.insert(item.id) {
+                candidates.push(item);
+            }
+        }
+
+        let mut ranked: Vec<(i32, Item)> = Vec::new();
+        for item in candidates {
+            // Images have no text to look in. `clipnest list --search png`
+            // matching a screenshot would be a match on a label, not on content.
+            if item.is_image() {
+                continue;
+            }
+            let score = match search::score(&item.snippet, needle) {
+                Some(score) => score,
+                None if literal.contains(&item.id) => search::hidden_literal_score(needle),
+                None => continue,
+            };
+            ranked.push((score, item));
+        }
+
+        // The score decides first, and the timestamps only break ties: two
+        // entries that match equally well should come back newest first.
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.last_used_at.cmp(&a.1.last_used_at))
+                .then(b.1.id.cmp(&a.1.id))
+        });
+        let take = if limit < 0 {
+            ranked.len()
+        } else {
+            (limit as usize).min(ranked.len())
+        };
+        Ok(ranked
+            .into_iter()
+            .take(take)
+            .map(|(_, item)| item)
+            .collect())
+    }
+
     /// The full payload of one entry, for copying it back to the clipboard.
     pub fn content(&self, id: i64) -> rusqlite::Result<Option<Content>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT kind, text, mime, data, width, height FROM items WHERE id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, text, mime, data, width, height FROM items WHERE id = ?1")?;
         let mut rows = stmt.query(params![id])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -399,9 +523,11 @@ impl Store {
         )?;
         let pinned: Option<i64> = self
             .conn
-            .query_row("SELECT pinned FROM items WHERE id = ?1", params![id], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT pinned FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
             .optional()?;
         Ok(pinned.unwrap_or(0) != 0)
     }
@@ -434,11 +560,11 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        let pinned = self.conn.query_row(
-            "SELECT COUNT(*) FROM items WHERE pinned = 1",
-            [],
-            |row| row.get(0),
-        )?;
+        let pinned =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items WHERE pinned = 1", [], |row| {
+                    row.get(0)
+                })?;
         Ok((total, images, pinned))
     }
 
@@ -515,11 +641,7 @@ impl Store {
         Ok((before - self.disk_bytes()).max(0))
     }
 
-    fn query_items(
-        &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> rusqlite::Result<Vec<Item>> {
+    fn query_items(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<Vec<Item>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params, |row| {
             let kind: String = row.get(1)?;
@@ -544,9 +666,12 @@ impl Store {
     /// entry is never removed - not even by an age limit.
     fn trim(&self) -> rusqlite::Result<usize> {
         let mut removed = 0;
+        // Borrowed once for the whole decision: the settings cannot change
+        // halfway through, so the four limits below are the same set.
+        let config = self.config.borrow();
 
-        if self.config.max_age_days > 0 {
-            let cutoff = now_ms() - self.config.max_age_days * 86_400_000;
+        if config.max_age_days > 0 {
+            let cutoff = now_ms() - config.max_age_days * 86_400_000;
             removed += self.conn.execute(
                 "DELETE FROM items WHERE pinned = 0 AND last_used_at < ?1",
                 params![cutoff],
@@ -558,17 +683,16 @@ impl Store {
                  SELECT id FROM items WHERE pinned = 0
                  ORDER BY last_used_at DESC, id DESC LIMIT ?1
              )",
-            params![self.config.max_items],
+            params![config.max_items],
         )?;
 
         // Images are much heavier than text, so they get their own budget. The
         // prefix sum means the newest image always survives - except when the
         // budget is zero, which means "keep no images at all".
-        if self.config.image_budget_bytes <= 0 {
-            removed += self.conn.execute(
-                "DELETE FROM items WHERE pinned = 0 AND kind = 'image'",
-                [],
-            )?;
+        if config.image_budget_bytes <= 0 {
+            removed += self
+                .conn
+                .execute("DELETE FROM items WHERE pinned = 0 AND kind = 'image'", [])?;
         } else {
             removed += self.conn.execute(
                 "DELETE FROM items WHERE pinned = 0 AND kind = 'image' AND id NOT IN (
@@ -577,7 +701,7 @@ impl Store {
                          FROM items WHERE pinned = 0 AND kind = 'image'
                      ) WHERE running - length(data) <= ?1
                  )",
-                params![self.config.image_budget_bytes],
+                params![config.image_budget_bytes],
             )?;
         }
 
@@ -672,9 +796,15 @@ fn migration_steps(conn: &Connection) -> rusqlite::Result<()> {
 
     if table_exists(conn, "clipboard_items")? {
         let columns = table_columns(conn, "clipboard_items")?;
-        let usable = ["content", "content_hash", "pinned", "created_at", "last_used_at"]
-            .iter()
-            .all(|needed| columns.iter().any(|name| name == needed));
+        let usable = [
+            "content",
+            "content_hash",
+            "pinned",
+            "created_at",
+            "last_used_at",
+        ]
+        .iter()
+        .all(|needed| columns.iter().any(|name| name == needed));
         // A table whose columns we cannot read is left exactly as it is: this
         // build cannot interpret it, and dropping it would be throwing away
         // something a future version might understand.
@@ -792,7 +922,14 @@ fn columns_of(
             data,
             width,
             height,
-        } => ("image", None, Some(data), Some(mime.as_str()), *width, *height),
+        } => (
+            "image",
+            None,
+            Some(data),
+            Some(mime.as_str()),
+            *width,
+            *height,
+        ),
     }
 }
 
@@ -879,6 +1016,131 @@ mod tests {
         (store, dir)
     }
 
+    /// Inserts a text row straight into the table.
+    ///
+    /// `push` trims on every call, which is O(history) each time and makes a
+    /// thousand-row fixture a slow test; the search's own SQL and ranking are what
+    /// is under test here, not the insert path.
+    fn insert_text(store: &Store, text: &str, last_used_at: i64) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO items (kind, text, mime, width, height, hash, created_at, last_used_at)
+                 VALUES ('text', ?1, NULL, 0, 0, ?2, ?3, ?3)",
+                params![text, format!("row-{last_used_at}-{text}"), last_used_at],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn search_finds_the_spelling_that_was_actually_typed() {
+        let store = store();
+        store.push(&Content::Text("کتاب من".into())).unwrap();
+        store.push(&Content::Text("چیز دیگری".into())).unwrap();
+
+        // The Arabic keyboard's yeh and kaf, which is what a document pasted out
+        // of Word or a phone often carries.
+        let found = store.search("كتاب", 10).unwrap();
+        assert_eq!(found.len(), 1, "the folded search found {}", found.len());
+        assert!(found[0].snippet.contains("کتاب"));
+
+        // And the other direction, plus the marks that carry no meaning.
+        assert_eq!(store.search("کِتاب", 10).unwrap().len(), 1);
+        assert_eq!(store.search("چیز ديگرى", 10).unwrap().len(), 1);
+        assert!(store.search("ناموجود", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_ranks_a_real_match_above_a_scattered_one() {
+        let store = store();
+        // Scattered, but with one adjacent pair (`cl`), which is what a real
+        // half-remembered hit looks like - see `search::tests`.
+        insert_text(&store, "c li p somewhere", 3_000);
+        insert_text(&store, "clipboard history", 1_000);
+
+        let found = store.search("clip", 10).unwrap();
+        assert_eq!(found.len(), 2, "both rows match, one literally and one not");
+        assert!(found[0].snippet.contains("clipboard"));
+        assert!(found[1].snippet.contains("c li p"));
+    }
+
+    #[test]
+    fn search_breaks_ties_with_the_newest_entry() {
+        let store = store();
+        insert_text(&store, "same word", 1_000);
+        insert_text(&store, "same word", 2_000);
+
+        let found = store.search("same word", 10).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].last_used_at > found[1].last_used_at);
+    }
+
+    #[test]
+    fn an_empty_search_is_the_plain_history() {
+        let store = store();
+        store.push(&Content::Text("newer".into())).unwrap();
+        store.push(&Content::Text("older".into())).unwrap();
+        // Whitespace is not a needle either: a search box with a space in it must
+        // behave like an empty one, not like "find nothing".
+        for needle in ["", "   "] {
+            let found = store.search(needle, 10).unwrap();
+            assert_eq!(found.len(), 2, "{needle:?} should list everything");
+            assert!(
+                found[0].snippet.contains("older"),
+                "newest first, as `list`"
+            );
+        }
+    }
+
+    #[test]
+    fn search_is_capped_by_the_limit() {
+        let store = store();
+        for index in 0..20 {
+            insert_text(&store, &format!("repeated word {index}"), index);
+        }
+        assert_eq!(store.search("repeated", 5).unwrap().len(), 5);
+        assert_eq!(store.search("repeated", -1).unwrap().len(), 20);
+    }
+
+    #[test]
+    fn an_exact_word_is_found_however_old_it_is() {
+        let store = store();
+        // Older than the window the folded pass reads, and not pinned: only the
+        // database's own comparison can reach it.
+        insert_text(&store, "the needle is in here", 1);
+        for index in 0..(SEARCH_WINDOW + 5) {
+            insert_text(&store, &format!("filler {index}"), 10_000 + index);
+        }
+
+        let found = store.search("needle", 10).unwrap();
+        assert_eq!(found.len(), 1, "the literal pass has no window");
+
+        // The documented other half of that sentence: a folded match this old is
+        // out of reach, because it was never read. Stated as a test so that the
+        // limitation is a decision and not a surprise.
+        insert_text(&store, "كتاب قدیمی", 1);
+        assert!(
+            store.search("کتاب", 10).unwrap().is_empty(),
+            "a folded match outside the window is not found"
+        );
+    }
+
+    #[test]
+    fn search_never_returns_an_image() {
+        let store = store();
+        store
+            .push(&Content::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3, 4],
+                width: 2,
+                height: 2,
+            })
+            .unwrap();
+        // The word "Image" is in every image's preview text, and must not make
+        // them searchable: a match on a label is not a match on content.
+        assert!(store.search("Image", 10).unwrap().is_empty());
+    }
+
     #[test]
     fn pushes_and_dedupes() {
         let store = store();
@@ -933,7 +1195,9 @@ mod tests {
         let store = store();
         let max = Config::default().max_items;
         for index in 0..(max + 5) {
-            store.push(&Content::Text(format!("entry {index}"))).unwrap();
+            store
+                .push(&Content::Text(format!("entry {index}")))
+                .unwrap();
         }
         let survivor = store.list("", max + 10).unwrap().last().unwrap().id;
         store.set_pinned(survivor, true).unwrap();
@@ -952,7 +1216,9 @@ mod tests {
             ..Config::default()
         });
         for index in 0..20 {
-            store.push(&Content::Text(format!("entry {index}"))).unwrap();
+            store
+                .push(&Content::Text(format!("entry {index}")))
+                .unwrap();
         }
         let items = store.list("", -1).unwrap();
         assert_eq!(items.len(), 4);
@@ -976,10 +1242,7 @@ mod tests {
         let pinned_id = store.list("", -1).unwrap()[1].id;
         store
             .conn
-            .execute(
-                "UPDATE items SET last_used_at = ?1",
-                params![stale],
-            )
+            .execute("UPDATE items SET last_used_at = ?1", params![stale])
             .unwrap();
         store.set_pinned(pinned_id, true).unwrap();
 
@@ -1096,7 +1359,10 @@ mod tests {
         store.set_pinned(older_id, false).unwrap();
         store
             .conn
-            .execute("UPDATE items SET last_used_at = ?1 WHERE id = ?2", params![now, older_id])
+            .execute(
+                "UPDATE items SET last_used_at = ?1 WHERE id = ?2",
+                params![now, older_id],
+            )
             .unwrap();
         assert_eq!(
             store
@@ -1222,7 +1488,10 @@ mod tests {
         // they still display as "long ago" rather than as the year 1970.
         let kept = items.iter().find(|item| item.preview() == "kept").unwrap();
         assert_eq!(kept.created_at, 10_000);
-        let ancient = items.iter().find(|item| item.preview() == "ancient").unwrap();
+        let ancient = items
+            .iter()
+            .find(|item| item.preview() == "ancient")
+            .unwrap();
         assert_eq!(ancient.created_at, 5_000);
         assert!(ancient.pinned);
     }
@@ -1346,11 +1615,8 @@ mod tests {
         assert!(backup.is_file(), "no backup was written to {backup:?}");
         // Read it back through SQLite, the only reader that can be trusted to
         // say whether the copy is a working database rather than a copy of one.
-        let old = Connection::open_with_flags(
-            &backup,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
+        let old = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
         let text: String = old
             .query_row("SELECT content FROM clipboard_items", [], |row| row.get(0))
             .expect("the backup should still hold the pre-upgrade table");
@@ -1383,8 +1649,7 @@ mod tests {
             max_age_days: 1,
             ..Config::default()
         };
-        let store =
-            Store::from_conn_with(Connection::open_in_memory().unwrap(), config).unwrap();
+        let store = Store::from_conn_with(Connection::open_in_memory().unwrap(), config).unwrap();
 
         store.push(&Content::Text("pinned".into())).unwrap();
         let pinned_id = store.list("", 1).unwrap()[0].id;
@@ -1427,8 +1692,7 @@ mod tests {
             image_budget_bytes: 0,
             ..Config::default()
         };
-        let store =
-            Store::from_conn_with(Connection::open_in_memory().unwrap(), config).unwrap();
+        let store = Store::from_conn_with(Connection::open_in_memory().unwrap(), config).unwrap();
         store.push(&Content::Text("kept".into())).unwrap();
         store
             .push(&Content::Image {

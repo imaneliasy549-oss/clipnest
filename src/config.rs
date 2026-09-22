@@ -8,6 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+use crate::i18n::Lang;
 use crate::paste::Accelerator;
 
 /// How many unpinned entries we keep around.
@@ -53,7 +56,7 @@ const NUMBER_KEYS: [&str; 7] = [
 /// The settings whose value is text. Kept apart from the numbers so a value can
 /// be checked against what it actually means, instead of parsed as an integer
 /// and quietly rejected.
-const TEXT_KEYS: [&str; 1] = ["paste_key"];
+const TEXT_KEYS: [&str; 2] = ["paste_key", "language"];
 
 /// Every setting the file may hold. Used for the message a typo gets.
 fn known_keys() -> Vec<&'static str> {
@@ -77,6 +80,8 @@ pub struct Config {
     pub max_age_days: i64,
     /// The shortcut auto-paste types, or `None` when it is switched off.
     pub paste_key: Option<Accelerator>,
+    /// The language to write the interface in; `None` follows the locale.
+    pub language: Option<Lang>,
 }
 
 impl Default for Config {
@@ -93,6 +98,9 @@ impl Default for Config {
             // not parse would silently disable the feature, so it would be a bug
             // in this constant - `the_default_shortcut_parses` fails for it.
             paste_key: Accelerator::parse(DEFAULT_PASTE_KEY).ok(),
+            // `auto`: the locale decides, which is right for everyone who has
+            // already set one, and is overridable for everyone who has not.
+            language: None,
         }
     }
 }
@@ -185,25 +193,41 @@ impl Config {
                 continue;
             }
 
+            if key == "language" {
+                // `auto` (or an empty value) means "ask the environment"; an
+                // unknown name is reported rather than quietly turned into
+                // English, because a typo then looks like a broken translation.
+                config.language = match Lang::parse(value) {
+                    Some(language) => language,
+                    None => {
+                        notes.push(format!(
+                            "line {line_number}: '{value}' is not a language this build knows \
+                             (auto, en, fa), language keeps its default"
+                        ));
+                        continue;
+                    }
+                };
+                continue;
+            }
+
             if key == "paste_key" {
                 // Empty, `none` and `off` all mean "copy without pasting", which
                 // is easier to write than a binding nobody can guess.
                 let spelled = value.to_ascii_lowercase();
-                config.paste_key = if spelled.is_empty()
-                    || matches!(spelled.as_str(), "none" | "off" | "no")
-                {
-                    None
-                } else {
-                    match Accelerator::parse(value) {
-                        Ok(accelerator) => Some(accelerator),
-                        Err(err) => {
-                            notes.push(format!(
-                                "line {line_number}: {err}, paste_key keeps its default"
-                            ));
-                            continue;
+                config.paste_key =
+                    if spelled.is_empty() || matches!(spelled.as_str(), "none" | "off" | "no") {
+                        None
+                    } else {
+                        match Accelerator::parse(value) {
+                            Ok(accelerator) => Some(accelerator),
+                            Err(err) => {
+                                notes.push(format!(
+                                    "line {line_number}: {err}, paste_key keeps its default"
+                                ));
+                                continue;
+                            }
                         }
-                    }
-                };
+                    };
                 continue;
             }
 
@@ -234,8 +258,7 @@ impl Config {
                     config.panel_limit = bounded(&key, number, 1, 1000, &mut notes);
                 }
                 "poll_interval_ms" => {
-                    config.poll_interval_ms =
-                        bounded(&key, number, 100, 10_000, &mut notes) as u32;
+                    config.poll_interval_ms = bounded(&key, number, 100, 10_000, &mut notes) as u32;
                 }
                 "max_age_days" => {
                     config.max_age_days = bounded(&key, number, 0, 3650, &mut notes);
@@ -277,7 +300,118 @@ impl Config {
                     .map(Accelerator::describe)
                     .unwrap_or_else(|| "off".to_string()),
             ),
+            (
+                "language",
+                self.language
+                    .map(|language| language.code().to_string())
+                    .unwrap_or_else(|| "auto".to_string()),
+            ),
         ]
+    }
+
+    /// Writes these settings to `path`, keeping everything else in the file.
+    ///
+    /// The file belongs to whoever owns it, not to this program: comments, blank
+    /// lines, the order of the keys, and even lines this version does not know
+    /// are all left exactly where they are, and only the values of the settings
+    /// above are replaced - in place, keeping a trailing comment. A key the file
+    /// did not have is appended once.
+    ///
+    /// The write is atomic: a temporary file in the same directory, then a
+    /// rename. A crash or a full disk must not be able to leave a half-written
+    /// settings file, because the next start would read it.
+    ///
+    /// Returns the complaints the written file still has. That is how a typo
+    /// somebody made by hand reaches the window instead of staying invisible
+    /// until they run `clipnest config`.
+    pub fn save_preserving(&self, path: &Path) -> Result<Vec<String>, String> {
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let known = self.rows();
+        let mut written = String::with_capacity(existing.len() + 128);
+        let mut replaced: Vec<String> = Vec::new();
+
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            let setting = trimmed
+                .split_once('=')
+                .map(|(key, _)| key.trim().to_ascii_lowercase());
+            let known_value = setting
+                .as_ref()
+                .and_then(|name| known.iter().find(|(key, _)| key == name));
+            match known_value {
+                // A setting this build knows: replace its value, and keep the
+                // comment that followed the old one.
+                Some((name, value)) => {
+                    let comment = trimmed
+                        .split_once('#')
+                        .map(|(_, comment)| comment.trim())
+                        .filter(|comment| !comment.is_empty());
+                    written.push_str(name);
+                    written.push_str(" = ");
+                    written.push_str(value);
+                    if let Some(comment) = comment {
+                        written.push_str("    # ");
+                        written.push_str(comment);
+                    }
+                    written.push('\n');
+                    replaced.push((*name).to_string());
+                }
+                // Comments, blank lines, and lines this build cannot read are
+                // carried across byte for byte. Dropping somebody's comment
+                // because a settings window was opened would be rude, and
+                // dropping an unknown line would silently undo it.
+                None => {
+                    written.push_str(line);
+                    written.push('\n');
+                }
+            }
+        }
+
+        for (key, value) in &known {
+            if replaced.iter().any(|name| name == key) {
+                continue;
+            }
+            written.push_str(&format!("{key} = {value}\n"));
+        }
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        }
+        let temporary = path.with_extension("ini.tmp");
+        std::fs::write(&temporary, written.as_bytes())
+            .map_err(|err| format!("cannot write {}: {err}", temporary.display()))?;
+        std::fs::rename(&temporary, path).map_err(|err| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("cannot replace {}: {err}", path.display())
+        })?;
+
+        // What was written, read back the way the daemon will read it. A writer
+        // that produces a file the parser complains about is a bug this catches
+        // at the moment it happens rather than at the next start.
+        Ok(Config::parse(&written).1)
+    }
+
+    /// A short fingerprint of every setting in force.
+    ///
+    /// The daemon reports its own on `Status`, and the CLI compares it with the
+    /// file's. That is what tells "the file says 30" apart from "the running
+    /// daemon is doing 30": without it, an edited file looks applied while the
+    /// service keeps using what it read at startup, and nothing says so.
+    pub fn digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        for (key, value) in self.rows() {
+            hasher.update(key.as_bytes());
+            hasher.update(b"=");
+            hasher.update(value.as_bytes());
+            hasher.update(b";");
+        }
+        hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     /// The values the shell extension asks for over D-Bus, with `WIRE_KEYS` as
@@ -334,6 +468,9 @@ max_age_days = {age}
 # What auto-paste types into the window you came from, after picking an entry.
 # Write `none` to only copy, and leave the pasting to you.
 paste_key = {paste}
+# The language of the panel, the settings window and the CLI: auto, en or fa.
+# `auto` follows the locale (LANG / LC_ALL), which is right for most people.
+language = auto
 ",
             max_items = config.max_items,
             image_budget = config.image_budget_bytes / BYTES_PER_MB,
@@ -409,15 +546,26 @@ mod tests {
         // Auto-paste is on unless the file says otherwise, and a constant that
         // did not parse would switch it off without a word to anybody.
         let key = Config::default().paste_key;
-        assert_eq!(key.as_ref().map(Accelerator::describe), Some("<ctrl>v".to_string()));
+        assert_eq!(
+            key.as_ref().map(Accelerator::describe),
+            Some("<ctrl>v".to_string())
+        );
     }
 
     #[test]
     fn pasting_can_be_switched_off_in_words() {
-        for spelling in ["paste_key = none", "paste_key = off", "paste_key = NO", "paste_key ="] {
+        for spelling in [
+            "paste_key = none",
+            "paste_key = off",
+            "paste_key = NO",
+            "paste_key =",
+        ] {
             let (config, notes) = Config::parse(&format!("{spelling}\n"));
             assert!(notes.is_empty(), "{spelling}: {notes:?}");
-            assert!(config.paste_key.is_none(), "{spelling} should disable pasting");
+            assert!(
+                config.paste_key.is_none(),
+                "{spelling} should disable pasting"
+            );
         }
     }
 
@@ -452,7 +600,9 @@ mod tests {
         assert_eq!(config.max_items, 5);
         assert_eq!(notes.len(), 4, "{notes:?}");
         assert!(notes[0].contains("unknown setting 'minimum'") && notes[0].contains("max_items"));
-        assert!(notes[1].contains("'lots' is not a number") && notes[1].contains("keeps its default"));
+        assert!(
+            notes[1].contains("'lots' is not a number") && notes[1].contains("keeps its default")
+        );
         // Out of range is clamped rather than dropped.
         assert!(notes[2].contains("outside 100..=10000"), "{:?}", notes[2]);
         assert_eq!(config.poll_interval_ms, 100);
@@ -463,7 +613,8 @@ mod tests {
 
     #[test]
     fn zero_turns_capture_off() {
-        let (config, notes) = Config::parse("max_image_mb = 0\nmax_text_mb = 0\nimage_budget_mb = 0\n");
+        let (config, notes) =
+            Config::parse("max_image_mb = 0\nmax_text_mb = 0\nimage_budget_mb = 0\n");
         assert!(notes.is_empty(), "{notes:?}");
         assert!(!config.takes_images());
         assert!(!config.takes_text());
@@ -490,12 +641,16 @@ mod tests {
             poll_interval_ms: 900,
             max_age_days: 4,
             paste_key: None,
+            language: None,
         };
         let rows = config.rows();
         // Every setting is listed, and the ones the file spells out are all here.
         assert_eq!(rows.len(), NUMBER_KEYS.len() + TEXT_KEYS.len());
         for key in known_keys() {
-            assert!(rows.iter().any(|(name, _)| *name == key), "{key} is missing");
+            assert!(
+                rows.iter().any(|(name, _)| *name == key),
+                "{key} is missing"
+            );
         }
         assert_eq!(rows[0], ("max_items", "7".to_string()));
         assert_eq!(rows[1], ("image_budget_mb", "9".to_string()));
@@ -546,5 +701,195 @@ mod tests {
         assert_eq!(loaded.config.max_items, 42);
         assert_eq!(loaded.notes.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A path nothing else in this run will use.
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "clipnest-save-{name}-{}-{}.ini",
+            std::process::id(),
+            crate::db::now_ms()
+        ))
+    }
+
+    #[test]
+    fn saving_keeps_the_comments_and_the_lines_it_does_not_know() {
+        let path = scratch("comments");
+        std::fs::write(
+            &path,
+            "# how many entries I keep\nmax_items = 42\n\nmax_age_days = 7\ncustom_thing = 1\n",
+        )
+        .unwrap();
+
+        let config = Config {
+            max_items: 120,
+            ..Config::default()
+        };
+        let notes = config.save_preserving(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(written.contains("# how many entries I keep"), "{written}");
+        assert!(written.contains("max_items = 120"), "{written}");
+        assert!(written.contains("custom_thing = 1"), "{written}");
+        // The line the parser cannot read is still reported, not hidden by the
+        // fact that the write itself worked.
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("custom_thing"));
+    }
+
+    #[test]
+    fn saving_keeps_a_trailing_comment_on_the_same_line() {
+        let path = scratch("trailing");
+        std::fs::write(&path, "max_items = 42    # keep it small\n").unwrap();
+
+        let config = Config {
+            max_items: 7,
+            ..Config::default()
+        };
+        config.save_preserving(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            written.contains("max_items = 7    # keep it small"),
+            "{written}"
+        );
+        // And the value really is the new one, not the commented-out old one.
+        let (parsed, notes) = Config::parse(&written);
+        assert_eq!(parsed.max_items, 7);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn saving_a_missing_file_writes_every_setting_once() {
+        let path = scratch("fresh");
+        let _ = std::fs::remove_file(&path);
+
+        let config = Config {
+            max_items: 55,
+            ..Config::default()
+        };
+        config.save_preserving(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        for (key, value) in config.rows() {
+            assert_eq!(
+                written.matches(&format!("{key} = ")).count(),
+                1,
+                "{key} should appear exactly once in:\n{written}"
+            );
+            assert!(
+                written.contains(&format!("{key} = {value}")),
+                "{key}: {written}"
+            );
+        }
+        let (parsed, notes) = Config::parse(&written);
+        assert_eq!(parsed, config);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn saving_twice_is_the_same_as_saving_once() {
+        // The settings window writes on every Apply. A writer that appended the
+        // same key again each time would grow the file for no reason, and the
+        // last line wins in the parser - which is a silent way to lose an edit.
+        let path = scratch("twice");
+        std::fs::write(&path, "# a header\nmax_items = 42\n").unwrap();
+        let config = Config {
+            max_items: 99,
+            ..Config::default()
+        };
+        config.save_preserving(&path).unwrap();
+        let once = std::fs::read_to_string(&path).unwrap();
+        config.save_preserving(&path).unwrap();
+        let twice = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(once, twice);
+        assert_eq!(twice.matches("max_items = ").count(), 1);
+    }
+
+    #[test]
+    fn every_setting_round_trips_through_the_file() {
+        let path = scratch("round-trip");
+        let _ = std::fs::remove_file(&path);
+        let config = Config {
+            max_items: 7,
+            image_budget_bytes: 3 * BYTES_PER_MB,
+            max_text_bytes: 2 * BYTES_PER_MB,
+            max_image_bytes: 4 * BYTES_PER_MB,
+            panel_limit: 33,
+            poll_interval_ms: 700,
+            max_age_days: 14,
+            paste_key: Accelerator::parse("<Super>v").ok(),
+            language: Some(crate::i18n::Lang::Fa),
+        };
+        config.save_preserving(&path).unwrap();
+        let loaded = Config::load_from(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.config, config, "notes: {:?}", loaded.notes);
+        assert!(loaded.notes.is_empty());
+    }
+
+    #[test]
+    fn the_language_is_settable_and_reported() {
+        let (config, notes) = Config::parse("language = fa\n");
+        assert!(notes.is_empty());
+        assert_eq!(config.language, Some(crate::i18n::Lang::Fa));
+        assert_eq!(
+            config
+                .rows()
+                .iter()
+                .find(|(key, _)| *key == "language")
+                .unwrap()
+                .1,
+            "fa"
+        );
+
+        // `auto` is a real value and means the locale decides.
+        let (auto, notes) = Config::parse("language = auto\n");
+        assert!(notes.is_empty());
+        assert_eq!(auto.language, None);
+
+        // A language this build does not know is reported, not silently kept:
+        // otherwise a typo looks exactly like a translation that failed.
+        let (_, notes) = Config::parse("language = klingon\n");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    #[test]
+    fn the_digest_follows_the_values() {
+        // The daemon reports this and the CLI compares it with the file's, so it
+        // has to change when a setting changes and stay equal otherwise.
+        let base = Config::default();
+        assert_eq!(base.digest(), Config::default().digest());
+        assert_eq!(base.digest(), Config::parse("").0.digest());
+        assert_ne!(
+            base.digest(),
+            Config {
+                max_items: base.max_items + 1,
+                ..base.clone()
+            }
+            .digest()
+        );
+        assert_ne!(
+            base.digest(),
+            Config {
+                paste_key: None,
+                ..base.clone()
+            }
+            .digest()
+        );
+        assert_ne!(
+            base.digest(),
+            Config {
+                language: Some(crate::i18n::Lang::Fa),
+                ..base.clone()
+            }
+            .digest()
+        );
     }
 }

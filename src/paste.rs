@@ -103,8 +103,7 @@ impl Accelerator {
     /// binding GNOME would accept as a shortcut.
     pub fn parse(binding: &str) -> Result<Self, String> {
         let (written, key) = install::split_binding(binding)?;
-        let keysym = keysym_of(&key)
-            .ok_or_else(|| format!("'{key}' is not a key GDK can name"))?;
+        let keysym = keysym_of(&key).ok_or_else(|| format!("'{key}' is not a key GDK can name"))?;
         // GDK does not care in which order the modifiers were written; the
         // sequence below does, so it is fixed here rather than wherever the
         // binding happened to come from.
@@ -257,9 +256,7 @@ impl Reason {
             }
             Reason::Denied => "run 'clipnest paste-access' to be asked again",
             Reason::Locked => "unlock the screen, then run 'clipnest paste-access'",
-            Reason::Broken => {
-                "try again; if it keeps failing: systemctl --user restart clipnest"
-            }
+            Reason::Broken => "try again; if it keeps failing: systemctl --user restart clipnest",
         }
     }
 }
@@ -486,8 +483,8 @@ struct Client {
 
 impl Client {
     fn connect() -> Result<Self, Failure> {
-        let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
-            .map_err(|err| {
+        let connection =
+            gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).map_err(|err| {
                 Failure::new(
                     Reason::Unavailable,
                     format!("cannot reach the session bus: {err}"),
@@ -579,8 +576,12 @@ impl Client {
         // The handle is in the reply, but it is also derived from the token we
         // just sent. Falling back to the derived path costs nothing and covers a
         // backend that answers without it.
-        Ok(dict_string(&results, "session_handle")
-            .unwrap_or_else(|| format!("{PORTAL_OBJECT_PATH}/session/{}/{session_token}", self.sender())))
+        Ok(dict_string(&results, "session_handle").unwrap_or_else(|| {
+            format!(
+                "{PORTAL_OBJECT_PATH}/session/{}/{session_token}",
+                self.sender()
+            )
+        }))
     }
 
     /// Asks for the keyboard, and for the grant to be remembered.
@@ -589,8 +590,7 @@ impl Client {
     /// a refused option is not a refused session, so it is retried without.
     fn select_devices(&self, session: &str) -> Result<(), Failure> {
         let restore = load_token();
-        let mut extra: Vec<(&str, glib::Variant)> =
-            vec![("types", DEVICE_KEYBOARD.to_variant())];
+        let mut extra: Vec<(&str, glib::Variant)> = vec![("types", DEVICE_KEYBOARD.to_variant())];
         if let Some(token) = restore.as_deref() {
             extra.push(("restore_token", token.to_variant()));
         }
@@ -604,10 +604,8 @@ impl Client {
             Err(first) => {
                 // Nothing to restore and nothing to remember: just the keyboard.
                 let handle_token = self.new_token();
-                let options = self.options(
-                    &handle_token,
-                    &[("types", DEVICE_KEYBOARD.to_variant())],
-                );
+                let options =
+                    self.options(&handle_token, &[("types", DEVICE_KEYBOARD.to_variant())]);
                 let params = (object_path(session)?, options).to_variant();
                 self.request("SelectDevices", &handle_token, params)
                     .map(|_| ())
@@ -906,9 +904,8 @@ fn screen_locked(connection: &gio::DBusConnection) -> Option<bool> {
 }
 
 fn object_path(value: &str) -> Result<ObjectPath, Failure> {
-    ObjectPath::try_from(value).map_err(|_| {
-        Failure::new(Reason::Broken, format!("'{value}' is not an object path"))
-    })
+    ObjectPath::try_from(value)
+        .map_err(|_| Failure::new(Reason::Broken, format!("'{value}' is not an object path")))
 }
 
 /// The entries of a D-Bus dictionary, with each value unwrapped from its variant.
@@ -928,7 +925,9 @@ fn dict_entries(dict: &glib::Variant) -> HashMap<String, glib::Variant> {
 }
 
 fn dict_string(dict: &HashMap<String, glib::Variant>, key: &str) -> Option<String> {
-    dict.get(key).and_then(|value| value.str()).map(str::to_string)
+    dict.get(key)
+        .and_then(|value| value.str())
+        .map(str::to_string)
 }
 
 // --------------------------------------------------------------------------
@@ -1223,7 +1222,9 @@ mod tests {
         assert_eq!(built.type_().as_str(), "a{sv}");
         // The values keep their own types inside it.
         assert_eq!(
-            dict_entries(&built).get("types").and_then(|v| v.get::<u32>()),
+            dict_entries(&built)
+                .get("types")
+                .and_then(|v| v.get::<u32>()),
             Some(DEVICE_KEYBOARD)
         );
     }
@@ -1282,9 +1283,15 @@ mod tests {
             dict_string(&read, "session_handle").as_deref(),
             Some("/org/freedesktop/portal/desktop/session/1_42/clipnest1_0")
         );
-        assert_eq!(dict_string(&read, "restore_token").as_deref(), Some("abc123"));
+        assert_eq!(
+            dict_string(&read, "restore_token").as_deref(),
+            Some("abc123")
+        );
         assert_eq!(dict_string(&read, "missing"), None);
-        assert_eq!(read.get("devices").and_then(|value| value.get::<u32>()), Some(1));
+        assert_eq!(
+            read.get("devices").and_then(|value| value.get::<u32>()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1461,7 +1468,10 @@ mod tests {
 
         // A file that is not there is a state of its own, not an error: it just
         // means auto-paste has not been allowed yet.
-        assert_eq!(token_state_at(&base.join("clipnest/nothing")), TokenState::Missing);
+        assert_eq!(
+            token_state_at(&base.join("clipnest/nothing")),
+            TokenState::Missing
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

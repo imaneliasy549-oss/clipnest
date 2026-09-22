@@ -12,7 +12,9 @@ import {
     imageKey,
     pickImageMimetype,
     readStalled,
+    refusalOf,
     textKey,
+    textWithinLimit,
     toByteArray,
     withinLimit,
 } from './lib/clipboard.js';
@@ -34,8 +36,8 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
  */
 /** How often to ask for the settings until the daemon answers. */
 const CONFIG_RETRY_TICKS = 5;
-/** How often to ask again afterwards, so an edit takes effect within a minute. */
-const CONFIG_REFRESH_TICKS = 150;
+/** How often to ask again afterwards, so an edit takes effect within seconds. */
+const CONFIG_REFRESH_TICKS = 25;
 
 /** Mimetypes St.Clipboard.get_text() can hand back. */
 const TEXT_MIMETYPES = ['text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING'];
@@ -71,6 +73,11 @@ export default class ClipNestExtension extends Extension {
         this._reading = false;
         this._readStartedAt = 0;
         this._warnedDaemon = false;
+        this._configTicks = 0;
+        // The last payload the daemon refused, so the same complaint is logged
+        // once instead of on every poll.
+        this._refusedKey = null;
+        this._refusedReason = null;
         this._enabled = true;
         // The fallbacks are the daemon's own defaults; the real numbers arrive
         // through `_loadConfig`. They live in one object now so the pure
@@ -113,6 +120,8 @@ export default class ClipNestExtension extends Extension {
         this._bus = null;
         this._lastKey = null;
         this._reading = false;
+        this._refusedKey = null;
+        this._refusedReason = null;
         this._settings.loaded = false;
     }
 
@@ -217,14 +226,21 @@ export default class ClipNestExtension extends Extension {
                 this._endRead();
                 if (!this._enabled)
                     return;
-                if (!text || !withinLimit(text.length, this._settings.maxTextBytes))
+                // Bytes, not UTF-16 units: the limit arrives over D-Bus as a byte
+                // count, and a mismatch is a copy the daemon refuses while this
+                // side believes it sent something acceptable.
+                if (!text || !textWithinLimit(text, this._settings.maxTextBytes)) {
+                    if (text)
+                        this._reportRefusal(textKey(text, this._checksum.bind(this)),
+                            `text over the ${this._settings.maxTextBytes} byte limit`);
                     return;
+                }
 
                 const key = textKey(text, this._checksum.bind(this));
                 if (key === this._lastKey)
                     return;
                 this._lastKey = key;
-                this._send('PushText', new GLib.Variant('(s)', [text]));
+                this._send('PushText', new GLib.Variant('(s)', [text]), key);
             });
         } catch (e) {
             this._endRead();
@@ -248,7 +264,7 @@ export default class ClipNestExtension extends Extension {
                     if (key === this._lastKey)
                         return;
                     this._lastKey = key;
-                    this._send('PushImage', new GLib.Variant('(say)', [mimetype, data]));
+                    this._send('PushImage', new GLib.Variant('(say)', [mimetype, data]), key);
                 });
         } catch (e) {
             this._endRead();
@@ -272,7 +288,16 @@ export default class ClipNestExtension extends Extension {
         }
     }
 
-    _send(method, params) {
+    /**
+     * Sends one payload, and reads what the daemon says about it.
+     *
+     * A push answers `(accepted, reason)`. A refusal must **not** clear
+     * `_lastKey`: that guard is what stops the same clipboard content from being
+     * read and sent again on the next poll, which for an oversized screenshot
+     * would mean transferring megabytes every 400 ms forever. The refusal is
+     * reported once instead, and stays reported until the clipboard changes.
+     */
+    _send(method, params, key) {
         if (!this._enabled || !this._bus)
             return;
         try {
@@ -282,9 +307,9 @@ export default class ClipNestExtension extends Extension {
                 (connection, result) => {
                     if (!this._enabled)
                         return;
+                    let reply;
                     try {
-                        connection.call_finish(result);
-                        this._warnedDaemon = false;
+                        reply = connection.call_finish(result);
                     } catch (e) {
                         // The daemon may simply not be up yet: forget the
                         // fingerprint so the next poll sends this payload again.
@@ -294,11 +319,32 @@ export default class ClipNestExtension extends Extension {
                             log(`ClipNest: cannot reach the daemon (${e.message}); ` +
                                 'is clipnest.service running?');
                         }
+                        return;
                     }
+                    this._warnedDaemon = false;
+                    const reason = refusalOf(reply);
+                    if (reason)
+                        this._reportRefusal(key, reason);
                 });
         } catch (e) {
             this._lastKey = null;
             logError(e, 'ClipNest: cannot talk to the daemon');
         }
+    }
+
+    /**
+     * Says, once per payload, that the daemon did not keep it.
+     *
+     * The daemon counts these too (`clipnest stats`), but the journal line is
+     * what a user finds while it is still happening - and if the refusal came
+     * from this side, before anything was sent, the daemon never saw it at all.
+     */
+    _reportRefusal(key, reason) {
+        if (this._refusedKey === key && this._refusedReason === reason)
+            return;
+        this._refusedKey = key;
+        this._refusedReason = reason;
+        log(`ClipNest: this copy was not recorded (${reason}). ` +
+            "Run 'clipnest stats' to count these and 'clipnest config' for the limits.");
     }
 }

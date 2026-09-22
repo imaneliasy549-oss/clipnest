@@ -9,6 +9,7 @@ Two hard floors, and 22.04 is below both of them:
 | What | 22.04 (jammy) has | This needs |
 | --- | --- | --- |
 | GTK | 4.6.1 | **4.8** — the crate asks for it (`features = ["v4_8"]`) because decoding a clipboard image from memory uses `gdk::Texture::from_bytes`, which did not exist before 4.8 |
+| libadwaita | 1.1 | **1.4** — the settings window is built from `AdwSpinRow`, `AdwEntryRow` and `AdwToolbarView`, which arrived in 1.4 (and 1.4 is what GNOME 45 ships) |
 | GNOME Shell | 42 | **45** — `extension.js` is written against the GJS/Shell APIs of 45 and newer |
 
 And the floor of the package in `../ubuntu-24.04-amd64/` is `libc6 (>= 2.39)`,

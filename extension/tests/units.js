@@ -16,8 +16,11 @@ import {
     imageKey,
     pickImageMimetype,
     readStalled,
+    refusalOf,
     textKey,
+    textWithinLimit,
     toByteArray,
+    utf8Length,
     withinLimit,
 } from '../lib/clipboard.js';
 
@@ -185,6 +188,61 @@ ok(withinLimit(10, 100), 'a normal payload is sent');
 ok(!withinLimit(10, 0), 'a limit of zero means the kind is off');
 ok(!withinLimit(0, 100), 'an empty payload is not an entry');
 ok(!withinLimit(101, 100), 'one byte over is over');
+
+// ---------------------------------------------------------------------------
+section('how many bytes a text really is');
+
+// `text.length` counts UTF-16 code units; the daemon's limit is bytes. The two
+// agree for ascii and disagree for everything else, which is how a copy used to
+// pass this side's check, arrive at the daemon, get refused there, and vanish.
+eq(utf8Length('hello'), 5, 'ascii is one byte per character');
+eq(utf8Length('سلام'), 8, 'Persian is two bytes per character, not four units');
+eq(utf8Length('😀'), 4, 'an emoji outside the BMP is four bytes over two units');
+eq(utf8Length('aک😀'), 7, 'mixed text adds up');
+eq(utf8Length(''), 0, 'nothing is no bytes');
+
+ok(!textWithinLimit('x', 0), 'a limit of zero turns the kind off');
+ok(!textWithinLimit('', 1024), 'an empty text is not an entry');
+ok(textWithinLimit('hello', 1024), 'a small ascii text fits');
+ok(!textWithinLimit('hello', 4), 'a small text over a small limit does not');
+ok(textWithinLimit('hello', 5), 'exactly at the limit still fits');
+
+// The case that was wrong: 400 Persian characters are 400 UTF-16 units - under a
+// 1024 byte limit by the old count - but 800 bytes, which is not.
+//   400 units -> 800 bytes, so a 500 byte limit is one the old check passed
+//   (400 <= 500) and the real size does not (800 > 500).
+eq('سلام'.repeat(100).length, 400, 'the UTF-16 length is what the old check used');
+ok(!textWithinLimit('سلام'.repeat(100), 500), 'the real byte size decides');
+ok(textWithinLimit('سلام'.repeat(100), 1024), 'the same text fits a limit it really fits');
+
+// The counting loop must not run when it cannot change the answer: this is the
+// every-poll path, and hashing megabytes of text on every tick is the kind of
+// cost that only shows up on someone else's machine.
+let counted = 0;
+const counting = text => {
+    counted += 1;
+    return utf8Length(text);
+};
+ok(textWithinLimit('short', 1024 * 1024, counting), 'a short text is accepted');
+eq(counted, 0, 'and it is accepted without counting any bytes');
+ok(textWithinLimit('x'.repeat(400 * 1024), 1024 * 1024, counting), 'a long text is accepted');
+eq(counted, 1, 'a long text is counted before it is accepted');
+
+// ---------------------------------------------------------------------------
+section('what the daemon says about a push');
+
+// The daemon answers `(accepted, reason)`. Reading it wrong matters in both
+// directions: a missed refusal is a copy lost in silence, and an invented one is
+// a warning about something that worked.
+eq(refusalOf(null), null, 'a daemon that answers nothing is assumed to have kept it');
+eq(refusalOf({}), null, 'so is a reply of an unexpected shape');
+eq(refusalOf({deepUnpack: () => { throw new Error('no such method'); }}), null,
+    'an older daemon that cannot answer this method is not a refusal');
+eq(refusalOf({deepUnpack: () => [true, '']}), null, 'accepted means accepted');
+eq(refusalOf({deepUnpack: () => [false, 'image-too-big']}), 'image-too-big',
+    'the reason travels back');
+eq(refusalOf({deepUnpack: () => [false, '']}), 'refused',
+    'a refusal without a reason is still a refusal');
 
 log('');
 if (failures === 0) {
