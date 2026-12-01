@@ -75,6 +75,7 @@ The portal grant is keyboard-only (`types=keyboard`): no screen capture, no mous
 | `empty` | a cancelled copy |
 | `skipped-app` | the copy came from an application in `skip_apps` - not a failure, the point of the list |
 | `storage-error` | SQLite could not record the clipboard item |
+| `capture-paused` | A timed pause prevented this copy from being written to history |
 
 `PushTextFrom` / `PushImageFrom` are the same two calls with the window class of the focused window appended, which is what the skip list is matched against (`Config::skips_app`, case-insensitive substring either way, so `keepass` answers for `org.keepassxc.KeePassXC`). They are separate methods rather than an extra argument precisely so that neither side has to be updated first: an old daemon has no such method, the extension recognizes that one error (`isUnknownMethodError`, which deliberately does *not* match `ServiceUnknown` - the daemon simply not being up yet) and sends the older call; an old extension never asks for the new name at all. The name is a hint: it comes from `global.display.focus_window`, it is empty when the shell cannot tell, and an empty name records the copy exactly as before.
 

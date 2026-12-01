@@ -123,11 +123,19 @@ portable="clipnest-$version-$arch-linux-gnu"
 case "$arch" in x86_64|aarch64) ;; *) mode=source ;; esac
 if command -v apk >/dev/null 2>&1; then mode=source; fi
 
+# Older bundles do not accept --check. Probe the executable directly so
+# checks never invoke an install script, regardless of the bundle version.
+check_binary() {
+    if "$scratch/$portable/bin/clipnest" version; then return 0; fi
+    printf '%s\n' 'ClipNest could not start. Check GTK 4, libadwaita, SQLite and libc.' >&2
+    return 1
+}
+
 if [ "$mode" = auto ] && asset_digest "$portable.tar.gz" >/dev/null; then
     if [ "$dependencies" -eq 1 ]; then install_dependencies runtime; fi
     download "$portable.tar.gz"
     tar -xzf "$scratch/$portable.tar.gz" -C "$scratch"
-    if sh "$scratch/$portable/install.sh" --check; then
+    if check_binary; then
         if [ "$check" -eq 0 ]; then sh "$scratch/$portable/install.sh"; fi
         exit 0
     fi
@@ -144,11 +152,11 @@ tar -xzf "$scratch/clipnest-$version.tar.gz" -C "$scratch"
 (
     cd "$scratch/clipnest-$version"
     make bootstrap
-    make dist-tarball
+    CARGO_TARGET_DIR=target make dist-tarball
 )
 tar -xzf "$scratch/clipnest-$version/dist/tarball/$portable.tar.gz" -C "$scratch"
 if [ "$check" -eq 1 ]; then
-    sh "$scratch/$portable/install.sh" --check
+    check_binary
 else
     sh "$scratch/$portable/install.sh"
 fi
