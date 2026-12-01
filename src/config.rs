@@ -58,8 +58,9 @@ const NUMBER_KEYS: [&str; 7] = [
 /// The settings whose value is text. Kept apart from the numbers so a value can
 /// be checked against what it actually means, instead of parsed as an integer
 /// and quietly rejected.
-const TEXT_KEYS: [&str; 6] = [
+const TEXT_KEYS: [&str; 7] = [
     "paste_key",
+    "panel_paste",
     "language",
     "default_tab",
     "passwords_tab",
@@ -76,6 +77,52 @@ fn known_keys() -> Vec<&'static str> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelPaste {
+    #[default]
+    All,
+    Copy,
+    Keyboard,
+    Click,
+}
+
+impl PanelPaste {
+    pub const ALL: [Self; 4] = [Self::All, Self::Copy, Self::Keyboard, Self::Click];
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str().eq_ignore_ascii_case(value))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Copy => "copy",
+            Self::Keyboard => "keyboard",
+            Self::Click => "click",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Keyboard and click",
+            Self::Copy => "Copy only",
+            Self::Keyboard => "Keyboard only",
+            Self::Click => "Click only",
+        }
+    }
+
+    pub fn allows(self, keyboard: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Copy => false,
+            Self::Keyboard => keyboard,
+            Self::Click => !keyboard,
+        }
+    }
+}
+
 /// The effective settings. Sizes are kept in bytes because that is what every
 /// caller compares against; the file and the CLI speak megabytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +136,8 @@ pub struct Config {
     pub max_age_days: i64,
     /// The shortcut auto-paste types, or `None` when it is switched off.
     pub paste_key: Option<Accelerator>,
+    /// Which panel activations paste after copying.
+    pub panel_paste: PanelPaste,
     /// The language to write the interface in; `None` follows the locale.
     pub language: Option<Lang>,
     /// The tab the panel opens on.
@@ -117,6 +166,7 @@ impl Default for Config {
             // not parse would silently disable the feature, so it would be a bug
             // in this constant - `the_default_shortcut_parses` fails for it.
             paste_key: Accelerator::parse(DEFAULT_PASTE_KEY).ok(),
+            panel_paste: PanelPaste::default(),
             // `auto`: the locale decides, which is right for everyone who has
             // already set one, and is overridable for everyone who has not.
             language: None,
@@ -254,6 +304,16 @@ impl Config {
                 continue;
             }
 
+            if key == "panel_paste" {
+                match PanelPaste::parse(value) {
+                    Some(mode) => config.panel_paste = mode,
+                    None => notes.push(format!(
+                        "line {line_number}: '{value}' is not a panel_paste mode (all, copy, keyboard, click)"
+                    )),
+                }
+                continue;
+            }
+
             if key == "default_tab" {
                 config.default_tab = match Tab::parse(value) {
                     Some(tab) => tab,
@@ -365,6 +425,7 @@ impl Config {
                     .map(Accelerator::describe)
                     .unwrap_or_else(|| "off".to_string()),
             ),
+            ("panel_paste", self.panel_paste.as_str().to_string()),
             (
                 "language",
                 self.language
@@ -559,6 +620,8 @@ max_age_days = {age}
 # What auto-paste types into the window you came from, after picking an entry.
 # Write `none` to only copy, and leave the pasting to you.
 paste_key = {paste}
+# What pastes after copying in the panel: all, copy, keyboard or click.
+panel_paste = all
 # The language of the panel, the settings window and the CLI: auto, en or fa.
 # `auto` follows the locale (LANG / LC_ALL), which is right for most people.
 language = auto
@@ -767,6 +830,24 @@ mod tests {
     }
 
     #[test]
+    fn panel_paste_selects_which_actions_paste() {
+        for (value, keyboard, click) in [
+            ("all", true, true),
+            ("copy", false, false),
+            ("keyboard", true, false),
+            ("click", false, true),
+        ] {
+            let (config, notes) = Config::parse(&format!("panel_paste = {value}"));
+            assert!(notes.is_empty());
+            assert_eq!(config.panel_paste.allows(true), keyboard, "{value}");
+            assert_eq!(config.panel_paste.allows(false), click, "{value}");
+        }
+        let (config, notes) = Config::parse("panel_paste = invalid");
+        assert_eq!(config.panel_paste, PanelPaste::All);
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
     fn prints_the_same_numbers_it_handed_out() {
         let config = Config {
             max_items: 7,
@@ -777,6 +858,7 @@ mod tests {
             poll_interval_ms: 900,
             max_age_days: 4,
             paste_key: None,
+            panel_paste: PanelPaste::Copy,
             language: None,
             default_tab: Tab::Secrets,
             passwords_tab: false,
@@ -964,6 +1046,7 @@ mod tests {
             poll_interval_ms: 700,
             max_age_days: 14,
             paste_key: Accelerator::parse("<Super>v").ok(),
+            panel_paste: PanelPaste::Click,
             language: Some(crate::i18n::Lang::Fa),
             default_tab: Tab::Links,
             passwords_tab: false,

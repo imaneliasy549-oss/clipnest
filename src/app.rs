@@ -17,6 +17,8 @@ use crate::search;
 pub const BUS_NAME: &str = "dev.clipnest.Daemon";
 pub const OBJECT_PATH: &str = "/dev/clipnest/Daemon";
 pub const INTERFACE: &str = "dev.clipnest.Daemon";
+// The shell extension recognizes this format and skips our own clipboard writes.
+const CLIPNEST_MIMETYPE: &str = "application/x-clipnest-selection";
 /// GApplication's own identity, deliberately *not* `BUS_NAME`: it is taken while
 /// the application registers, which would publish the API name a moment before
 /// the interface behind it exists. See `register_dbus`.
@@ -572,17 +574,20 @@ pub enum Refusal {
     /// The copy came from an application the user listed in `skip_apps`. Not a
     /// failure: the whole point is that it is not recorded.
     SkippedApp,
+    /// SQLite could not save the clipboard entry.
+    StorageError,
 }
 
 impl Refusal {
     /// Every reason, in the order the counters and the report use.
-    const ALL: [Refusal; 6] = [
+    const ALL: [Refusal; 7] = [
         Refusal::TextTooBig,
         Refusal::ImageTooBig,
         Refusal::Undecodable,
         Refusal::SwitchedOff,
         Refusal::Empty,
         Refusal::SkippedApp,
+        Refusal::StorageError,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -593,6 +598,7 @@ impl Refusal {
             Refusal::SwitchedOff => "capture-off",
             Refusal::Empty => "empty",
             Refusal::SkippedApp => "skipped-app",
+            Refusal::StorageError => "storage-error",
         }
     }
 }
@@ -714,6 +720,14 @@ impl Daemon {
         refusal
     }
 
+    fn record_copy(&self, content: &Content) -> Result<(), Refusal> {
+        self.store.push(content).map_err(|err| {
+            self.refuse(Refusal::StorageError, &format!("a clipboard entry ({err})"))
+        })?;
+        self.refresh_panel();
+        Ok(())
+    }
+
     /// Re-reads the settings file and puts the new limits to work at once.
     ///
     /// Returns what the file now says and every line that could not be
@@ -730,8 +744,7 @@ impl Daemon {
         // Trimming here is what makes a lowered limit take effect now rather than
         // at the next copy: the daemon may have been running for days.
         match self.store.set_config(loaded.config) {
-            Ok(dropped) if dropped > 0 => self.refresh_panel_now(),
-            Ok(_) => {}
+            Ok(_) => self.refresh_panel(),
             Err(err) => eprintln!("clipnest: cannot apply the new settings: {err}"),
         }
         (settings, loaded.notes)
@@ -848,6 +861,7 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
 
     let window = adw::ApplicationWindow::builder()
         .application(&daemon.app)
+        .title(t("Clipboard history"))
         .decorated(false)
         .resizable(false)
         .default_width(520)
@@ -915,7 +929,7 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
 
     {
         let ui = ui.clone();
-        list.connect_row_activated(move |_, row| activate_pos(&ui, row.index() as usize));
+        list.connect_row_activated(move |_, row| activate_pos(&ui, row.index() as usize, false));
     }
 
     {
@@ -938,7 +952,10 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         window.connect_notify_local(Some("is-active"), move |window, _| {
             if window.is_visible() && !window.is_active() {
                 if let Some(ui) = weak.upgrade() {
-                    hide_panel(&ui);
+                    // A context menu can take focus from its own panel on X11.
+                    if !ui.popover.is_visible() {
+                        hide_panel(&ui);
+                    }
                 } else {
                     window.set_visible(false);
                 }
@@ -1060,10 +1077,10 @@ type ActionHandler = fn(&Rc<Ui>, i64);
 fn install_actions(window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
     let actions: [(&str, ActionHandler); 5] = [
         ("copy", |ui, id| {
-            copy_item(ui, id, true);
+            let _ = copy_item(ui, id, false);
         }),
         ("plain", |ui, id| {
-            copy_plain_item(ui, id);
+            copy_plain_item(ui, id, false);
         }),
         ("preview", preview_item),
         ("pin", toggle_pin),
@@ -1077,12 +1094,13 @@ fn install_actions(window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
             .insert(name.to_string(), action.clone());
         let ui = ui.clone();
         action.connect_activate(move |_, _| {
-            let target = *ui.menu_target.borrow();
+            let target = ui.menu_target.borrow_mut().take();
             let Some(position) = target else { return };
             ui.popover.popdown();
             // The menu is opened on a row; the action is about what that row
             // stands for, which for a snippet is a snippet and not an entry.
-            match ui.slices.borrow().get(position).copied() {
+            let slice = ui.slices.borrow().get(position).copied();
+            match slice {
                 Some(Slice::Item(index)) => {
                     let id = ui.items.borrow().get(index).map(|item| item.id);
                     if let Some(id) = id {
@@ -1247,23 +1265,30 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                         // panel, so the copying itself stays window-free - and it
                         // stays a plain copy: a command that also typed into
                         // whatever is focused would be a nasty surprise.
-                        match daemon.existing_panel() {
-                            Some(ui) => {
-                                copy_item(&ui, id, false);
-                            }
-                            None => {
-                                copy_to_clipboard_item(&daemon.store, id);
-                            }
+                        let copied = match daemon.existing_panel() {
+                            Some(ui) => copy_item(&ui, id, false),
+                            None => copy_to_clipboard_item(&daemon.store, id),
+                        };
+                        match copied {
+                            Ok(()) => invocation.return_value(None),
+                            Err(err) => invocation.return_dbus_error(
+                                "dev.clipnest.Daemon.CopyFailed",
+                                &err,
+                            ),
                         }
-                        invocation.return_value(None);
                     }
                     // `clipnest paste <n>`: copy an entry *and* put it into the
                     // window the user is working in. This is the same thing a
                     // click on a row does, which is why it is asked for by name.
                     "Paste" => {
                         let id = params.child_value(0).get::<u32>().unwrap_or(0) as i64;
-                        let note = paste_entry(&daemon, id);
-                        invocation.return_value(Some(&one(note)));
+                        match paste_entry(&daemon, id) {
+                            Ok(note) => invocation.return_value(Some(&one(note))),
+                            Err(err) => invocation.return_dbus_error(
+                                "dev.clipnest.Daemon.CopyFailed",
+                                &err,
+                            ),
+                        }
                     }
                     // Asking for the permission is a separate step because it
                     // waits for a human: `clipnest paste-access` triggers this,
@@ -1527,9 +1552,7 @@ fn store_text(daemon: &Daemon, text: &str, application: &str) -> Result<(), Refu
             ),
         ));
     }
-    daemon.store.push(&Content::Text(text.to_string())).ok();
-    daemon.refresh_panel();
-    Ok(())
+    daemon.record_copy(&Content::Text(text.to_string()))
 }
 
 /// Records one copy of an image, or says why it was not recorded.
@@ -1578,9 +1601,7 @@ fn store_image(
         width,
         height,
     };
-    daemon.store.push(&image).ok();
-    daemon.refresh_panel();
-    Ok(())
+    daemon.record_copy(&image)
 }
 
 /// The size of an encoded image, or `None` when it cannot be decoded.
@@ -1625,7 +1646,7 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
                 // application, so it is the same key here.
                 'v' if shift => {
                     if let Some(id) = selected_pos(ui).and_then(|pos| item_id_at(ui, pos)) {
-                        copy_plain_item(ui, id);
+                        copy_plain_item(ui, id, ui.store.config().panel_paste.allows(true));
                     } else if let Some(snippet) =
                         selected_pos(ui).and_then(|pos| snippet_at(ui, pos))
                     {
@@ -1662,7 +1683,7 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
         }
         gdk::Key::Return | gdk::Key::KP_Enter => {
             if let Some(row) = ui.list.selected_row() {
-                activate_pos(ui, row.index() as usize);
+                activate_pos(ui, row.index() as usize, true);
             }
             glib::Propagation::Stop
         }
@@ -1733,6 +1754,14 @@ fn item_id_at(ui: &Rc<Ui>, position: usize) -> Option<i64> {
         Some(Slice::Item(index)) => ui.items.borrow().get(index).map(|item| item.id),
         _ => None,
     }
+}
+
+fn item_position(ui: &Rc<Ui>, id: i64) -> Option<usize> {
+    let index = ui.items.borrow().iter().position(|item| item.id == id)?;
+    ui.slices
+        .borrow()
+        .iter()
+        .position(|slice| matches!(slice, Slice::Item(row) if *row == index))
 }
 
 /// The snippet at a list position, if that row is one.
@@ -1816,7 +1845,7 @@ fn activate_nth(ui: &Rc<Ui>, nth: usize) {
     });
     if let Some(position) = position {
         select_pos(ui, position);
-        activate_pos(ui, position);
+        activate_pos(ui, position, true);
     }
 }
 
@@ -1837,9 +1866,9 @@ fn scroll_row_into_view(ui: &Rc<Ui>, row: &gtk::ListBoxRow) {
 
 /// Picks whatever the row at `position` stands for: an entry from the history,
 /// or a saved snippet.
-fn activate_pos(ui: &Rc<Ui>, position: usize) {
+fn activate_pos(ui: &Rc<Ui>, position: usize, keyboard: bool) {
     if let Some(id) = item_id_at(ui, position) {
-        copy_item(ui, id, true);
+        let _ = copy_item(ui, id, ui.store.config().panel_paste.allows(keyboard));
         return;
     }
     if let Some(snippet) = snippet_at(ui, position) {
@@ -1847,7 +1876,7 @@ fn activate_pos(ui: &Rc<Ui>, position: usize) {
     }
 }
 
-/// Puts a snippet on the clipboard, and pastes it when the session allows it.
+/// Puts a snippet on the clipboard.
 ///
 /// A snippet is deliberately not a history entry: picking one copies it and
 /// leaves the history alone, so the texts a user keeps on hand never push the
@@ -1858,41 +1887,47 @@ fn copy_snippet(ui: &Rc<Ui>, snippet: &Snippet, plain: bool) {
     } else {
         snippet.text.clone()
     };
-    copy_to_clipboard(&Content::Text(text));
-    close_then_paste(ui);
+    match copy_to_clipboard(&Content::Text(text)) {
+        Ok(()) => finish_copy(ui, false),
+        Err(err) => ui.hint.set_text(&err),
+    }
 }
 
-/// Closes the panel and types the paste shortcut into whatever gets the focus.
+/// Closes the panel and, when requested, pastes after it loses focus.
 ///
 /// Shared by every path that pastes, so none of them can forget the order: hide
 /// first, or the keys go to our own search box.
-fn close_then_paste(ui: &Rc<Ui>) {
-    let accel = ui.store.config().paste_key;
+fn finish_copy(ui: &Rc<Ui>, paste: bool) {
+    ui.animation.set(ui.animation.get() + 1);
     if ui.window.is_visible() {
         // Hidden at once rather than faded: `paste_when_focused` waits for the
         // window to lose the focus, and a 130 ms fade is 130 ms of the wrong
         // window being focused.
-        ui.animation.set(ui.animation.get() + 1);
         ui.window.set_visible(false);
     }
-    if let Some(accel) = accel {
-        paste_when_focused(ui, accel);
+    if paste {
+        if let Some(accel) = ui.store.config().paste_key {
+            paste_when_focused(ui, accel);
+        }
     }
 }
 
-/// Copies the entry as plain text and pastes it, which is what `Ctrl+Shift+V`
-/// does in the panel.
+/// Copies the entry as plain text and pastes it when requested.
 ///
 /// Only text has a plain form: an image has no formatting to strip, so the key
 /// does nothing to one rather than pretending otherwise.
-fn copy_plain_item(ui: &Rc<Ui>, id: i64) {
+fn copy_plain_item(ui: &Rc<Ui>, id: i64, paste: bool) {
     let Some(Content::Text(text)) = ui.store.content(id).ok().flatten() else {
         return;
     };
     let plain = kind::plain_text(&text);
-    copy_to_clipboard(&Content::Text(plain));
+    if let Err(err) = copy_to_clipboard(&Content::Text(plain)) {
+        ui.hint.set_text(&err);
+        return;
+    }
     ui.store.touch(id).ok();
-    close_then_paste(ui);
+    ui.dirty.set(true);
+    finish_copy(ui, paste);
 }
 
 /// Opens a full-size view of an image entry, or says why there is nothing to
@@ -1944,28 +1979,23 @@ fn preview_item(ui: &Rc<Ui>, id: i64) {
 
 /// Puts an entry back on the clipboard and marks it as used. Needs no window,
 /// so `clipnest pick` and the D-Bus `Pick` call work with the panel closed.
-fn copy_to_clipboard_item(store: &Store, id: i64) -> bool {
-    let Some(content) = store.content(id).ok().flatten() else {
-        return false;
-    };
-    copy_to_clipboard(&content);
+fn copy_to_clipboard_item(store: &Store, id: i64) -> Result<(), String> {
+    let content = store
+        .content(id)
+        .map_err(|err| format!("cannot read entry {id}: {err}"))?
+        .ok_or_else(|| format!("there is no entry with id {id}"))?;
+    copy_to_clipboard(&content)?;
     store.touch(id).ok();
-    true
+    Ok(())
 }
 
 /// The panel's version of the same thing: it gets out of the way, and when asked
 /// for it types the paste shortcut into the window that gets the focus back.
-fn copy_item(ui: &Rc<Ui>, id: i64, paste: bool) -> bool {
-    if !copy_to_clipboard_item(&ui.store, id) {
-        return false;
-    }
-    ui.window.set_visible(false);
-    if paste {
-        if let Some(accel) = ui.store.config().paste_key.clone() {
-            paste_when_focused(ui, accel);
-        }
-    }
-    true
+fn copy_item(ui: &Rc<Ui>, id: i64, paste: bool) -> Result<(), String> {
+    copy_to_clipboard_item(&ui.store, id).inspect_err(|err| ui.hint.set_text(err))?;
+    ui.dirty.set(true);
+    finish_copy(ui, paste);
+    Ok(())
 }
 
 /// `Paste` over D-Bus: the same thing a click does, with an answer for the CLI.
@@ -1973,39 +2003,43 @@ fn copy_item(ui: &Rc<Ui>, id: i64, paste: bool) -> bool {
 /// entry will only copy it.
 fn keys_hint(store: &Store) -> String {
     let keys = t("Ctrl+P pin \u{00b7} Ctrl+Shift+V plain \u{00b7} Alt+1-9 pick \u{00b7} Ctrl+Tab tabs \u{00b7} Esc close");
-    match store.config().paste_key.as_ref() {
-        None => format!("\u{21b5} {} \u{00b7} {keys}", t("Copy")),
-        Some(_) if paste::status().ready() => {
-            format!("\u{21b5} {} \u{00b7} {keys}", t("Copy and paste it"))
-        }
-        Some(_) => format!(
-            "\u{21b5} {} \u{00b7} {} \u{00b7} {keys}",
-            t("Copy"),
-            t("paste needs permission: clipnest paste-access")
-        ),
+    let config = store.config();
+    let shortcut_set = config.paste_key.is_some();
+    let keyboard_paste = shortcut_set && config.panel_paste.allows(true);
+    let click_paste = shortcut_set && config.panel_paste.allows(false);
+    let ready = paste::status().ready();
+    let enter = t(if keyboard_paste && ready {
+        "Copy and paste it"
+    } else {
+        "Copy"
+    });
+    let mut hint = format!("\u{21b5} {enter}");
+    if click_paste && !keyboard_paste && ready {
+        hint.push_str(&format!(" \u{00b7} {}", t("Click to paste")));
     }
+    if (click_paste || keyboard_paste) && !ready {
+        hint.push_str(&format!(
+            " \u{00b7} {}",
+            t("paste needs permission: clipnest paste-access")
+        ));
+    }
+    format!("{hint} \u{00b7} {keys}")
 }
 
-fn paste_entry(daemon: &Daemon, id: i64) -> String {
-    let accel = daemon.store.config().paste_key.clone();
-    let copied = match daemon.existing_panel() {
-        Some(ui) => copy_item(&ui, id, true),
+fn paste_entry(daemon: &Daemon, id: i64) -> Result<String, String> {
+    let accel = daemon.store.config().paste_key;
+    match daemon.existing_panel() {
+        Some(ui) => copy_item(&ui, id, true)?,
         None => {
             // No panel to get out of the way, so there is nothing to wait for and
             // the keys can go straight out.
-            let copied = copy_to_clipboard_item(&daemon.store, id);
-            if copied {
-                if let Some(accel) = accel.clone() {
-                    paste::request(accel);
-                }
+            copy_to_clipboard_item(&daemon.store, id)?;
+            if let Some(accel) = accel.clone() {
+                paste::request(accel);
             }
-            copied
         }
-    };
-    if !copied {
-        return format!("there is no entry with id {id}");
     }
-    match accel {
+    Ok(match accel {
         // Claiming a paste that is still sitting behind a permission dialog
         // would be a lie the user only discovers in their editor, so "ready" is
         // the only state in which the paste is reported as done.
@@ -2018,7 +2052,7 @@ fn paste_entry(daemon: &Daemon, id: i64) -> String {
             }
         }
         None => "copied, but auto-paste is switched off in the settings".to_string(),
-    }
+    })
 }
 
 /// Types the paste shortcut once the panel has really let go of the keyboard.
@@ -2034,19 +2068,27 @@ fn paste_when_focused(ui: &Rc<Ui>, accel: Accelerator) {
     const PATIENCE: u32 = 25;
     const GRACE: u32 = 4;
 
-    let waited = Rc::new(Cell::new(0u32));
-    let grace = Rc::new(Cell::new(0u32));
+    let mut waited = 0;
+    let mut grace = 0;
+    let animation = ui.animation.get();
     let weak = Rc::downgrade(ui);
     glib::timeout_add_local(Duration::from_millis(30), move || {
         let Some(ui) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        if ui.window.is_active() && waited.get() < PATIENCE {
-            waited.set(waited.get() + 1);
+        if ui.animation.get() != animation {
+            return glib::ControlFlow::Break;
+        }
+        if ui.window.is_active() {
+            waited += 1;
+            if waited >= PATIENCE {
+                return glib::ControlFlow::Break;
+            }
+            grace = 0;
             return glib::ControlFlow::Continue;
         }
-        grace.set(grace.get() + 1);
-        if grace.get() < GRACE {
+        grace += 1;
+        if grace < GRACE {
             return glib::ControlFlow::Continue;
         }
         paste::request(accel.clone());
@@ -2076,12 +2118,8 @@ fn set_hint(hint: &gtk::Label, store: &Store) {
 fn toggle_pin(ui: &Rc<Ui>, id: i64) {
     ui.store.toggle_pinned(id).ok();
     refresh(ui);
-    // Keep the selection on the entry we just pinned.
-    if let Some(index) = ui.items.borrow().iter().position(|item| item.id == id) {
-        if let Some(row) = ui.list.row_at_index(index as i32) {
-            ui.list.select_row(Some(&row));
-            scroll_row_into_view(ui, &row);
-        }
+    if let Some(position) = item_position(ui, id) {
+        select_pos(ui, position);
     }
 }
 
@@ -2098,37 +2136,38 @@ fn delete_item(ui: &Rc<Ui>, id: i64) {
     if count > 0 {
         // The row that took its place, which is the one the eye lands on next.
         let target = index.min(count - 1).max(0) as usize;
-        if let Some(position) = (0..ui.slices.borrow().len())
-            .filter(|position| is_selectable(ui, *position))
-            .nth(target)
-        {
+        let position = ui.items.borrow().get(target).map(|item| item.id);
+        if let Some(position) = position.and_then(|id| item_position(ui, id)) {
             select_pos(ui, position);
         }
     }
 }
 
-fn copy_to_clipboard(content: &Content) {
-    let Some(display) = gdk::Display::default() else {
-        return;
+fn copy_to_clipboard(content: &Content) -> Result<(), String> {
+    let display = gdk::Display::default()
+        .ok_or_else(|| t("No graphical display is available").to_string())?;
+    let value = match content {
+        Content::Text(text) if text.contains('\0') => {
+            return Err(t("The stored text contains a NUL character").to_string());
+        }
+        Content::Text(text) => text.to_value(),
+        Content::Image { data, .. } => texture_from_bytes(data)
+            .ok_or_else(|| t("The stored image can no longer be decoded").to_string())?
+            .to_value(),
     };
-    let clipboard = display.clipboard();
+    let marker =
+        gdk::ContentProvider::for_bytes(CLIPNEST_MIMETYPE, &glib::Bytes::from_static(b"1"));
+    let provider =
+        gdk::ContentProvider::new_union(&[gdk::ContentProvider::for_value(&value), marker]);
+    display
+        .clipboard()
+        .set_content(Some(&provider))
+        .map_err(|err| err.to_string())?;
     // Middle-click paste uses the PRIMARY selection on X11 and Wayland alike.
     // Filling it too keeps both ways of pasting pointing at the entry just
     // picked, instead of at whatever was selected before.
-    let primary = display.primary_clipboard();
-    match content {
-        Content::Text(text) => {
-            clipboard.set_text(text);
-            primary.set_text(text);
-        }
-        Content::Image { data, .. } => match texture_from_bytes(data) {
-            Some(texture) => {
-                clipboard.set_texture(&texture);
-                primary.set_texture(&texture);
-            }
-            None => eprintln!("clipnest: the stored image can no longer be decoded"),
-        },
-    }
+    let _ = display.primary_clipboard().set_content(Some(&provider));
+    Ok(())
 }
 
 fn refresh(ui: &Rc<Ui>) {
@@ -2178,6 +2217,12 @@ fn candidate_window(limit: i64) -> i64 {
 }
 
 fn rebuild(ui: &Rc<Ui>, query: &str) {
+    // The menu belongs to a row in the old list.
+    ui.menu_target.borrow_mut().take();
+    if ui.popover.parent().is_some() {
+        ui.popover.popdown();
+        ui.popover.unparent();
+    }
     while let Some(child) = ui.list.first_child() {
         ui.list.remove(&child);
     }
@@ -2656,7 +2701,6 @@ fn open_menu(ui: &Rc<Ui>, position: usize, x: f64, y: f64) {
     if !is_selectable(ui, position) {
         return;
     }
-    *ui.menu_target.borrow_mut() = Some(position);
     let row = ui.list.row_at_index(position as i32);
     let Some(row) = row else { return };
     // "Preview" and "Pin" only mean something for one kind of row, so they are
@@ -2670,9 +2714,15 @@ fn open_menu(ui: &Rc<Ui>, position: usize, x: f64, y: f64) {
             .is_some_and(|item| item.is_image()),
         _ => false,
     };
-    for name in ["preview", "pin", "delete", "plain"] {
+    let is_history = item_id_at(ui, position).is_some();
+    for (name, enabled) in [
+        ("preview", is_image),
+        ("pin", is_history),
+        ("delete", is_history),
+        ("plain", !is_image),
+    ] {
         if let Some(action) = ui_popover_action(ui, name) {
-            action.set_enabled(if name == "preview" { is_image } else { true });
+            action.set_enabled(enabled);
         }
     }
 
@@ -2680,6 +2730,7 @@ fn open_menu(ui: &Rc<Ui>, position: usize, x: f64, y: f64) {
     if ui.popover.parent().is_some() {
         ui.popover.unparent();
     }
+    *ui.menu_target.borrow_mut() = Some(position);
     ui.popover.set_parent(&row);
     ui.popover
         .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));

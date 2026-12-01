@@ -332,10 +332,11 @@ impl Store {
         let now = now_ms();
         let hash = hash_of(content);
         let (kind, text, data, mime, width, height) = columns_of(content);
+        let transaction = self.conn.unchecked_transaction()?;
         // A second copy of something already in the history moves it back to the
         // top and counts one more use - it does not make a second row, which is
         // what a history full of the same password would look like otherwise.
-        self.conn.execute(
+        transaction.execute(
             "INSERT INTO items (kind, text, data, mime, width, height, hash, created_at, last_used_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT(hash) DO UPDATE SET
@@ -345,7 +346,9 @@ impl Store {
         )?;
         // Trimming is the only thing that ever removes rows, so it is also the
         // only place that has to hand the freed pages back to the file system.
-        if self.trim()? > 0 {
+        let removed = self.trim()?;
+        transaction.commit()?;
+        if removed > 0 {
             self.reclaim();
         }
         Ok(())
@@ -1368,6 +1371,27 @@ mod tests {
         assert_eq!(store.stats().unwrap().0, 2);
         let listed = store.list("", 10).unwrap();
         assert_eq!(listed[0].preview(), "world");
+    }
+
+    #[test]
+    fn a_failed_trim_rolls_back_the_new_copy() {
+        let store = store_with(Config {
+            max_items: 1,
+            ..Config::default()
+        });
+        store.push(&Content::Text("old".into())).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER block_trim BEFORE DELETE ON items
+                 BEGIN SELECT RAISE(ABORT, 'trim failed'); END;",
+            )
+            .unwrap();
+
+        assert!(store.push(&Content::Text("new".into())).is_err());
+        let items = store.list("", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].snippet, "old");
     }
 
     #[test]

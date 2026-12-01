@@ -8,6 +8,8 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 // import, so they can be tested outside the shell. What is left here is the part
 // that genuinely needs gnome-shell: the clipboard object, the timer and D-Bus.
 import {
+    CLIPNEST_MIMETYPE,
+    ClipboardRead,
     applicationOf,
     applyConfig,
     imageKey,
@@ -15,7 +17,6 @@ import {
     pickImageMimetype,
     pushMethod,
     pushSignature,
-    readStalled,
     refusalOf,
     textKey,
     textWithinLimit,
@@ -63,8 +64,8 @@ const IMAGE_MIMETYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/tiff', 
  *    `StClipboardCallbackFunc` is exported). Calling a `_finish` method throws,
  *    so the callback arguments have to be used directly.
  * 2. A callback read may never answer (a hung owner, a paste that was cancelled).
- *    `_reading` therefore carries a timestamp: without it one stuck transfer
- *    would disable clipboard capture for the rest of the session.
+ *    Each read has a deadline and a handle so a late callback cannot complete
+ *    a newer read.
  * 3. How big a payload may be, and how often to look, are the daemon's settings
  *    rather than this file's constants. `_loadConfig` asks for them over D-Bus
  *    and keeps asking until the daemon answers, because it is started lazily.
@@ -73,9 +74,10 @@ export default class ClipNestExtension extends Extension {
     enable() {
         this._clipboard = St.Clipboard.get_default();
         this._bus = Gio.DBus.session;
-        this._lastKey = null;
-        this._reading = false;
-        this._readStartedAt = 0;
+        this._lastDelivery = null;
+        this._read = new ClipboardRead();
+        this._calls = new Gio.Cancellable();
+        this._configPending = false;
         this._warnedDaemon = false;
         this._configTicks = 0;
         // The last payload the daemon refused, so the same complaint is logged
@@ -97,10 +99,7 @@ export default class ClipNestExtension extends Extension {
             pollIntervalMs: POLL_INTERVAL_MS,
             loaded: false,
         };
-        this._configTicks = 0;
         this._armTimer();
-        // The daemon is started by the first copy, so at login it may well not be
-        // there yet; `_poll` keeps asking until it answers.
         this._loadConfig();
     }
 
@@ -117,23 +116,21 @@ export default class ClipNestExtension extends Extension {
     }
 
     disable() {
-        // A read already in flight will still call back; the nulls below are why
-        // every callback checks `this._enabled` before touching anything.
         this._enabled = false;
+        const calls = this._calls;
+        this._calls = null;
+        calls.cancel();
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = 0;
         }
         this._clipboard = null;
         this._bus = null;
-        this._lastKey = null;
-        this._reading = false;
+        this._lastDelivery = null;
+        this._read = null;
         this._refusedKey = null;
         this._refusedReason = null;
         this._settings.loaded = false;
-        // Left as it is: whether the daemon speaks the newer calls says nothing
-        // about this extension's own state, and a daemon upgrade should be
-        // picked up without logging out.
     }
 
     /**
@@ -142,15 +139,18 @@ export default class ClipNestExtension extends Extension {
      * whatever is missing keeps its fallback.
      */
     _loadConfig() {
-        if (!this._bus || !this._enabled)
+        if (!this._bus || this._configPending)
             return;
+        const calls = this._calls;
+        this._configPending = true;
         try {
             this._bus.call(
                 BUS_NAME, OBJECT_PATH, INTERFACE, 'Config', null, null,
-                Gio.DBusCallFlags.NONE, 2000, null,
+                Gio.DBusCallFlags.NONE, 2000, calls,
                 (connection, result) => {
-                    if (!this._bus || !this._enabled)
+                    if (this._calls !== calls)
                         return;
+                    this._configPending = false;
                     let pairs;
                     try {
                         // One out-argument: an array of [key, value] pairs.
@@ -165,6 +165,7 @@ export default class ClipNestExtension extends Extension {
                     this._applyConfig(values);
                 });
         } catch (e) {
+            this._configPending = false;
             logError(e, 'ClipNest: cannot ask the daemon for its settings');
         }
     }
@@ -187,12 +188,8 @@ export default class ClipNestExtension extends Extension {
             this._loadConfig();
         }
 
-        if (readStalled(this._reading, this._readStartedAt,
-            GLib.get_monotonic_time(), READ_TIMEOUT_MS)) {
-            this._reading = false;
-        } else if (this._reading) {
+        if (this._read.pending(GLib.get_monotonic_time(), READ_TIMEOUT_MS))
             return;
-        }
 
         let mimetypes = [];
         try {
@@ -200,8 +197,10 @@ export default class ClipNestExtension extends Extension {
         } catch (e) {
             return;
         }
-        if (mimetypes.length === 0)
+        if (mimetypes.length === 0 || mimetypes.includes(CLIPNEST_MIMETYPE)) {
+            this._lastDelivery = null;
             return;
+        }
 
         // Text wins when the owner offers both: copying a cell out of a
         // spreadsheet or a link out of a browser should land as text, not as a
@@ -216,26 +215,20 @@ export default class ClipNestExtension extends Extension {
         // in transferring the payload at all.
         if (this._settings.maxImageBytes > 0) {
             const image = pickImageMimetype(mimetypes, IMAGE_MIMETYPES);
-            if (image)
+            if (image) {
                 this._readImage(image);
+                return;
+            }
         }
-    }
-
-    _beginRead() {
-        this._reading = true;
-        this._readStartedAt = GLib.get_monotonic_time();
-    }
-
-    _endRead() {
-        this._reading = false;
+        this._lastDelivery = null;
     }
 
     _readText() {
-        this._beginRead();
+        const app = this._focusedApp();
+        const read = this._read.begin(GLib.get_monotonic_time());
         try {
             this._clipboard.get_text(St.ClipboardType.CLIPBOARD, (_clipboard, text) => {
-                this._endRead();
-                if (!this._enabled)
+                if (!this._read?.finish(read))
                     return;
                 // Bytes, not UTF-16 units: the limit arrives over D-Bus as a byte
                 // count, and a mismatch is a copy the daemon refuses while this
@@ -248,37 +241,35 @@ export default class ClipNestExtension extends Extension {
                 }
 
                 const key = textKey(text, this._checksum.bind(this));
-                if (key === this._lastKey)
-                    return;
-                this._lastKey = key;
-                this._send('text', { text }, key);
+                this._offer('text', { text }, key, app);
             });
         } catch (e) {
-            this._endRead();
+            this._read?.finish(read);
             logError(e, 'ClipNest: reading the clipboard text failed');
         }
     }
 
     _readImage(mimetype) {
-        this._beginRead();
+        const app = this._focusedApp();
+        const read = this._read.begin(GLib.get_monotonic_time());
         try {
             this._clipboard.get_content(St.ClipboardType.CLIPBOARD, mimetype,
                 (_clipboard, bytes) => {
-                    this._endRead();
-                    if (!this._enabled)
+                    if (!this._read?.finish(read))
                         return;
                     const data = toByteArray(bytes);
-                    if (!data || !withinLimit(data.length, this._settings.maxImageBytes))
+                    if (!data)
                         return;
 
-                    const key = imageKey(data, this._checksum.bind(this));
-                    if (key === this._lastKey)
+                    const key = `${mimetype}:${imageKey(data, this._checksum.bind(this))}`;
+                    if (!withinLimit(data.length, this._settings.maxImageBytes)) {
+                        this._reportRefusal(key, `image over the ${this._settings.maxImageBytes} byte limit`);
                         return;
-                    this._lastKey = key;
-                    this._send('image', { mimetype, data }, key);
+                    }
+                    this._offer('image', { mimetype, data }, key, app);
                 });
         } catch (e) {
-            this._endRead();
+            this._read?.finish(read);
             logError(e, 'ClipNest: reading the clipboard image failed');
         }
     }
@@ -320,11 +311,19 @@ export default class ClipNestExtension extends Extension {
         }
     }
 
+    _offer(kind, values, key, app) {
+        if (key === this._lastDelivery?.key)
+            return;
+        const delivery = { key };
+        this._lastDelivery = delivery;
+        this._send(kind, values, delivery, app);
+    }
+
     /**
      * Sends one payload, and reads what the daemon says about it.
      *
      * A push answers `(accepted, reason)`. A refusal must **not** clear
-     * `_lastKey`: that guard is what stops the same clipboard content from being
+     * the fingerprint: that guard is what stops the same clipboard content from being
      * read and sent again on the next poll, which for an oversized screenshot
      * would mean transferring megabytes every 400 ms forever. The refusal is
      * reported once instead, and stays reported until the clipboard changes.
@@ -333,10 +332,8 @@ export default class ClipNestExtension extends Extension {
      * daemon that does not is asked the older way on the spot, so the two
      * versions can be installed in either order.
      */
-    _send(kind, values, key, application = null) {
-        if (!this._enabled || !this._bus)
-            return;
-        const app = application === null ? this._focusedApp() : application;
+    _send(kind, values, delivery, app) {
+        const calls = this._calls;
         const withApp = this._appAware && app.length > 0;
         const method = pushMethod(kind, withApp);
         const signature = pushSignature(kind, withApp);
@@ -348,9 +345,9 @@ export default class ClipNestExtension extends Extension {
             this._bus.call(
                 BUS_NAME, OBJECT_PATH, INTERFACE, method,
                 new GLib.Variant(signature, args), null,
-                Gio.DBusCallFlags.NONE, 2000, null,
+                Gio.DBusCallFlags.NONE, 2000, calls,
                 (connection, result) => {
-                    if (!this._enabled)
+                    if (this._calls !== calls)
                         return;
                     let reply;
                     try {
@@ -361,12 +358,13 @@ export default class ClipNestExtension extends Extension {
                         // way that daemon understands.
                         if (withApp && isUnknownMethodError(e.message)) {
                             this._appAware = false;
-                            this._send(kind, values, key, '');
+                            this._send(kind, values, delivery, '');
                             return;
                         }
                         // The daemon may simply not be up yet: forget the
                         // fingerprint so the next poll sends this payload again.
-                        this._lastKey = null;
+                        if (this._lastDelivery === delivery)
+                            this._lastDelivery = null;
                         if (!this._warnedDaemon) {
                             this._warnedDaemon = true;
                             log(`ClipNest: cannot reach the daemon (${e.message}); ` +
@@ -377,10 +375,11 @@ export default class ClipNestExtension extends Extension {
                     this._warnedDaemon = false;
                     const reason = refusalOf(reply);
                     if (reason)
-                        this._reportRefusal(key, reason);
+                        this._reportRefusal(delivery.key, reason);
                 });
         } catch (e) {
-            this._lastKey = null;
+            if (this._lastDelivery === delivery)
+                this._lastDelivery = null;
             logError(e, 'ClipNest: cannot talk to the daemon');
         }
     }

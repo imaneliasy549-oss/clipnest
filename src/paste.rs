@@ -55,6 +55,8 @@ const CALL_TIMEOUT_MS: i32 = 25_000;
 /// How long the whole handshake may take. Generous on purpose: this covers a
 /// permission dialog nobody is standing next to.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(300);
+/// After this, focus and clipboard contents may belong to a different action.
+const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Between two synthetic key events. Applications read the keyboard from a
 /// queue, and a modifier that arrives in the same millisecond as its key is not
 /// always applied first.
@@ -321,7 +323,7 @@ impl Default for Status {
 /// Returns immediately: the protocol runs on its own thread, and asking for the
 /// permission the first time can take as long as the user needs to answer.
 pub fn request(accel: Accelerator) {
-    queue(Job::Paste(accel));
+    queue(Job::Paste(accel, Instant::now() + PASTE_TIMEOUT));
 }
 
 /// Starts (or reuses) the portal session without typing anything, so the
@@ -340,7 +342,7 @@ pub fn status() -> Status {
 
 enum Job {
     Prepare,
-    Paste(Accelerator),
+    Paste(Accelerator, Instant),
 }
 
 fn status_slot() -> &'static Mutex<Status> {
@@ -403,6 +405,9 @@ fn worker(jobs: Receiver<Job>) {
     let _ = context.with_thread_default(|| {
         let mut client: Option<Client> = None;
         while let Ok(job) = jobs.recv() {
+            if matches!(&job, Job::Paste(_, deadline) if Instant::now() >= *deadline) {
+                continue;
+            }
             // Published before the work starts, because the handshake may sit in
             // front of a permission dialog for minutes and a caller deserves to
             // know that is what it is waiting for.
@@ -437,9 +442,13 @@ type CallFailure = Arc<Mutex<Option<String>>>;
 /// One job: make sure there is a session, then (for a paste) type into it.
 fn run(job: Job, client: &mut Option<Client>) -> Result<String, Failure> {
     let note = access(client)?;
-    let Job::Paste(accel) = job else {
+    let Job::Paste(accel, deadline) = job else {
         return Ok(note);
     };
+    let expired = || "copied; the paste request expired while waiting for the portal".to_string();
+    if Instant::now() >= deadline {
+        return Ok(expired());
+    }
     let active = client.as_ref().expect("access() leaves a client behind");
     match active.send(&accel) {
         Ok(()) => Ok(format!("pasted with {}", accel.describe())),
@@ -449,6 +458,9 @@ fn run(job: Job, client: &mut Option<Client>) -> Result<String, Failure> {
             // replaced, and it is worth one retry before giving up.
             *client = None;
             access(client)?;
+            if Instant::now() >= deadline {
+                return Ok(expired());
+            }
             let fresh = client.as_ref().expect("access() leaves a client behind");
             fresh.send(&accel).map_err(|second| {
                 Failure::new(

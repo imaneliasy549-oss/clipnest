@@ -1446,10 +1446,19 @@ fn doctor() -> ExitCode {
             } else {
                 warnings += 1;
                 warn(&format!("{total} copies were refused ({breakdown})"));
-                if skipped {
-                    hint("skipped-app is the privacy list; the rest are size limits (max_text_mb / max_image_mb)");
-                } else {
-                    hint("raise max_text_mb / max_image_mb in 'clipnest config', then 'clipnest reload'");
+                for (reason, _) in reasons {
+                    match reason.as_str() {
+                        "storage-error" => hint(
+                            "check the history database error with 'journalctl --user -u clipnest'",
+                        ),
+                        "text-too-big" => hint("check max_text_mb in 'clipnest config'"),
+                        "image-too-big" => hint("check max_image_mb in 'clipnest config'"),
+                        "capture-off" => {
+                            hint("check whether max_text_mb or max_image_mb is set to 0")
+                        }
+                        "skipped-app" => hint("skipped-app comes from the skip_apps list"),
+                        _ => {}
+                    }
                 }
             }
         }

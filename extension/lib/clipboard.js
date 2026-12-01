@@ -17,6 +17,9 @@ export const FINGERPRINT_BYTES = 64 * 1024;
 /** The lowest poll interval the extension will use, whatever the file says. */
 export const MIN_POLL_INTERVAL_MS = 100;
 
+// Also advertised by the GTK daemon when ClipNest owns the clipboard.
+export const CLIPNEST_MIMETYPE = 'application/x-clipnest-selection';
+
 /**
  * Up to this size an image is hashed as a whole, which cannot collide: two
  * different payloads of the same length can share their first and last 64 KiB,
@@ -94,16 +97,29 @@ export function applyConfig(current, values, floor = MIN_POLL_INTERVAL_MS) {
 }
 
 /**
- * Whether a transfer that was started is still worth waiting for.
- *
- * `St.Clipboard` has no changed signal, so this is a poll loop; a callback that
- * never arrives (a hung owner, a cancelled paste) would otherwise stop capture
- * for the rest of the session.
+ * Tracks which transfer may finish. A timed-out callback can still arrive
+ * after its replacement has started.
  */
-export function readStalled(reading, startedAtMicros, nowMicros, timeoutMs) {
-    if (!reading)
-        return false;
-    return (nowMicros - startedAtMicros) / 1000 >= timeoutMs;
+export class ClipboardRead {
+    _active = null;
+
+    pending(nowMicros, timeoutMs) {
+        if (this._active && nowMicros - this._active.startedAt >= timeoutMs * 1000)
+            this._active = null;
+        return this._active !== null;
+    }
+
+    begin(startedAt) {
+        this._active = { startedAt };
+        return this._active;
+    }
+
+    finish(request) {
+        if (this._active !== request)
+            return false;
+        this._active = null;
+        return true;
+    }
 }
 
 /**

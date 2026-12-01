@@ -10,6 +10,7 @@
  */
 
 import {
+    ClipboardRead,
     FINGERPRINT_BYTES,
     FULL_HASH_LIMIT,
     applicationOf,
@@ -19,7 +20,6 @@ import {
     pickImageMimetype,
     pushMethod,
     pushSignature,
-    readStalled,
     refusalOf,
     textKey,
     textWithinLimit,
@@ -172,9 +172,20 @@ eq(
 // ---------------------------------------------------------------------------
 section('a transfer that never answers');
 
-ok(readStalled(false, 0, 10_000_000, 3000) === false, 'nothing in flight, nothing to wait for');
-ok(readStalled(true, 0, 1_000_000, 3000) === false, 'still inside the timeout');
-ok(readStalled(true, 0, 3_000_000, 3000) === true, 'past the timeout the poller resumes');
+const read = new ClipboardRead();
+eq(read.pending(0, 3000), false, 'nothing in flight');
+const expired = read.begin(0);
+eq(read.pending(1_000_000, 3000), true, 'still inside the timeout');
+eq(read.pending(3_000_000, 3000), false, 'at the timeout the poller resumes');
+const current = read.begin(3_000_000);
+eq(read.finish(expired), false, 'a late callback is ignored');
+eq(read.pending(4_000_000, 3000), true, 'the replacement read is still in flight');
+const reenabled = new ClipboardRead();
+const newSession = reenabled.begin(3_000_000);
+eq(reenabled.finish(current), false, 'a previous session cannot complete a new read');
+eq(reenabled.finish(newSession), true, 'the current callback is accepted');
+eq(read.finish(current), true, 'the replacement callback is accepted');
+eq(read.pending(4_000_000, 3000), false, 'the successful read released the poller');
 
 // ---------------------------------------------------------------------------
 section('unwrapping what the clipboard hands back');

@@ -20,7 +20,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::gdk;
 
-use crate::config::{self, Config, BYTES_PER_MB};
+use crate::config::{self, Config, PanelPaste, BYTES_PER_MB};
 use crate::i18n::{self, t};
 use crate::paste;
 use crate::{app, install};
@@ -67,6 +67,7 @@ struct Fields {
     poll_interval_ms: adw::SpinRow,
     max_age_days: adw::SpinRow,
     paste_key: adw::EntryRow,
+    panel_paste: adw::ComboRow,
     language: adw::ComboRow,
     default_tab: adw::ComboRow,
     passwords_tab: adw::SwitchRow,
@@ -136,6 +137,10 @@ fn collect(fields: &Fields) -> Result<Config, Vec<String>> {
         poll_interval_ms: fields.poll_interval_ms.value() as u32,
         max_age_days: fields.max_age_days.value() as i64,
         paste_key,
+        panel_paste: PanelPaste::ALL
+            .get(fields.panel_paste.selected() as usize)
+            .copied()
+            .unwrap_or_default(),
         language,
         default_tab,
         // A switch row keeps its state in its `active` property.
@@ -274,6 +279,7 @@ fn build(app: &adw::Application) {
     )));
     for row in &[
         fields.default_tab.clone().upcast::<adw::PreferencesRow>(),
+        fields.panel_paste.clone().upcast(),
         fields.paste_key.clone().upcast(),
         shortcut_row(&window, &toasts).upcast(),
     ] {
@@ -446,6 +452,7 @@ fn reset_fields(fields: &Fields) {
     fields
         .paste_key
         .set_text(&paste_key_text(&Config::default()));
+    fields.panel_paste.set_selected(0);
     fields.language.set_selected(0);
     fields.default_tab.set_selected(0);
     fields.passwords_tab.set_active(defaults.passwords_tab);
@@ -513,6 +520,19 @@ fn fields_for(base: &Config) -> Fields {
             row.set_title(t("Auto-paste shortcut"));
             row.set_tooltip_text(Some(t("What is typed into the window you came from")));
             row.set_text(&paste_key_text(base));
+            row
+        },
+        panel_paste: {
+            let row = adw::ComboRow::new();
+            row.set_title(t("Auto-paste from the panel"));
+            let labels = PanelPaste::ALL.map(|mode| t(mode.label()));
+            row.set_model(Some(&gtk::StringList::new(&labels)));
+            row.set_selected(
+                PanelPaste::ALL
+                    .iter()
+                    .position(|mode| *mode == base.panel_paste)
+                    .unwrap_or(0) as u32,
+            );
             row
         },
         language: {
@@ -889,7 +909,7 @@ mod tests {
             return;
         }
         let base = Config::parse(
-            "max_items = 42\nmax_image_mb = 3\nmax_age_days = 9\npaste_key = <Super>v\nlanguage = fa\n",
+            "max_items = 42\nmax_image_mb = 3\nmax_age_days = 9\npaste_key = <Super>v\npanel_paste = keyboard\nlanguage = fa\n",
         )
         .0;
         let fields = fields_for(&base);
