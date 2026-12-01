@@ -572,8 +572,8 @@ fn fields_for(base: &Config) -> Fields {
             base.passwords_tab,
         ),
         mask_secrets: switch(
-            "Hide credentials until selected",
-            "A password is drawn as dots until you pick it",
+            "Mask credentials",
+            "Use Ctrl+R in the panel to reveal a credential",
             base.mask_secrets,
         ),
         skip_apps: {

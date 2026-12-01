@@ -24,6 +24,9 @@ commands:
   setup              finish an installation: extension, shortcut, service
   settings           open the settings window (GTK)
   toggle             show or hide the clipboard panel
+  pause [minutes]    pause new history for 15 minutes by default
+  resume             resume recording clipboard history
+  capture-status     show whether clipboard history is paused
   list               print the recent history
   search <query>     print the history entries containing a query
   snippet add <text> save a text that stays on top of the panel
@@ -64,6 +67,7 @@ options:
   --raw              stream a fetched image to stdout
   --force            export into a directory that is not empty
   --binding ACCEL    keybinding for setup and setup-shortcut
+  --no-paste-prompt  with setup: ask for paste access later
 ";
 
 fn main() -> ExitCode {
@@ -312,12 +316,13 @@ fn main() -> ExitCode {
         },
         "doctor" => doctor(),
         "settings" => settings(),
+        "pause" | "resume" | "capture-status" => capture_command(&command, &args.positional),
         "setup" => {
             let code = install::setup(args.value("--binding"));
             // The daemon is up again at this point, so the one thing that needs
             // the user's answer can be asked for now - while they are still
             // looking at the screen - instead of during the first click.
-            if code == ExitCode::SUCCESS {
+            if code == ExitCode::SUCCESS && !args.has("--no-paste-prompt") {
                 ask_for_paste_permission();
             }
             code
@@ -980,6 +985,55 @@ fn refusal_breakdown(reply: &glib::Variant) -> String {
     parts.join(", ")
 }
 
+fn capture_command(command: &str, values: &[String]) -> ExitCode {
+    let response = match (command, values) {
+        ("capture-status", []) => call_or_fail("CaptureStatus", None),
+        ("resume", []) => call_or_fail("SetCapturePause", Some(&(0u32,).to_variant())),
+        ("pause", []) => call_or_fail(
+            "SetCapturePause",
+            Some(&(app::DEFAULT_PAUSE_MINUTES,).to_variant()),
+        ),
+        ("pause", [minutes]) => {
+            let Ok(minutes) = minutes.parse::<u32>() else {
+                eprintln!(
+                    "usage: clipnest pause [1–{} minutes]",
+                    app::MAX_PAUSE_MINUTES
+                );
+                return ExitCode::FAILURE;
+            };
+            if !(1..=app::MAX_PAUSE_MINUTES).contains(&minutes) {
+                eprintln!(
+                    "usage: clipnest pause [1–{} minutes]",
+                    app::MAX_PAUSE_MINUTES
+                );
+                return ExitCode::FAILURE;
+            }
+            call_or_fail("SetCapturePause", Some(&(minutes,).to_variant()))
+        }
+        _ => {
+            eprintln!("usage: clipnest pause [minutes] | resume | capture-status");
+            return ExitCode::FAILURE;
+        }
+    };
+    match response {
+        Ok(reply) => {
+            let seconds = reply.child_get::<u64>(0);
+            if seconds == 0 {
+                println!("{}", i18n::t("Recording clipboard"));
+            } else {
+                println!(
+                    "{} · {:02}:{:02}",
+                    i18n::t("Capture paused"),
+                    seconds / 60,
+                    seconds % 60
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
 /// `clipnest reload`: make the running daemon use the settings file as it is
 /// now.
 ///
@@ -1437,11 +1491,12 @@ fn doctor() -> ExitCode {
             // a different answer: a copy the user asked not to keep is one the
             // daemon did exactly right to drop.
             let reasons = row_pairs(&reply.child_value(1));
-            let skipped = reasons.iter().any(|(reason, _)| reason == "skipped-app");
-            let only_skipped = skipped && reasons.iter().all(|(reason, _)| reason == "skipped-app");
+            let only_skipped = reasons
+                .iter()
+                .all(|(reason, _)| matches!(reason.as_str(), "skipped-app" | "capture-paused"));
             if only_skipped {
                 pass(&format!(
-                    "{total} copies were left out on purpose (they came from a skipped application)"
+                    "{total} copies were left out on purpose ({breakdown})"
                 ));
             } else {
                 warnings += 1;
@@ -2018,7 +2073,7 @@ const WITH_VALUE: [&str; 6] = [
     "--tab",
     "--label",
 ];
-const FLAGS: [&str; 3] = ["--json", "--raw", "--force"];
+const FLAGS: [&str; 4] = ["--json", "--raw", "--force", "--no-paste-prompt"];
 
 /// Tiny option parser: `--flag`, `--key value`, `--key=value`, and `--` to stop
 /// reading options.

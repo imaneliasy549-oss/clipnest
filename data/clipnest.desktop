@@ -6,9 +6,16 @@ Type=Application
 # window list; with it, it has a name and an icon.
 Name=ClipNest
 Comment=Clipboard history for GNOME on Wayland
+Comment[fa]=تاریخچهٔ کلیپ‌بورد برای گنوم
 Exec=/usr/bin/clipnest toggle
 Icon=dev.clipnest.Panel
 Terminal=false
-NoDisplay=true
 Categories=Utility;
-StartupNotify=false
+StartupNotify=true
+StartupWMClass=dev.clipnest.Panel
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Settings
+Name[fa]=تنظیمات
+Exec=/usr/bin/clipnest settings

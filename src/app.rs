@@ -42,6 +42,8 @@ const VIEWPORT_MARGIN: f64 = 240.0;
 /// their badges are counted over this, so it is the difference between "the
 /// Images tab is empty" and "there are no images".
 const REBUILD_WINDOW: i64 = 300;
+pub(crate) const DEFAULT_PAUSE_MINUTES: u32 = 15;
+pub(crate) const MAX_PAUSE_MINUTES: u32 = 24 * 60;
 
 /// The clipboard itself lives inside gnome-shell on Wayland (Mutter implements
 /// no data-control protocol, so a plain background process cannot read it), so
@@ -144,6 +146,13 @@ const IFACE_XML: &str = r#"<node>
       <arg type="a(ss)" name="counts" direction="out"/>
     </method>
     <method name="Refresh"/>
+    <method name="SetCapturePause">
+      <arg type="u" name="minutes" direction="in"/>
+      <arg type="t" name="remaining_seconds" direction="out"/>
+    </method>
+    <method name="CaptureStatus">
+      <arg type="t" name="remaining_seconds" direction="out"/>
+    </method>
     <method name="Reload">
       <arg type="a(ss)" name="settings" direction="out"/>
       <arg type="as" name="notes" direction="out"/>
@@ -276,14 +285,23 @@ window.clipnest-window {
   border: 1px solid @clipnest_border;
   border-radius: 16px;
 }
+.clipnest-toolbar { padding: 14px 14px 8px; }
+.clipnest-window-title { font-size: 1.24em; font-weight: 750; }
+.clipnest-capture { font-size: 0.88em; color: @clipnest_dim; }
+.clipnest-capture.paused { color: @clipnest_secret; font-weight: 700; }
+.clipnest-toolbar button { min-width: 34px; min-height: 34px; padding: 1px; border-radius: 10px; }
+.clipnest-toolbar button.paused { color: @clipnest_accent; background: @clipnest_hover; }
 .clipnest-search {
-  margin: 12px 12px 6px 12px;
+  margin: 4px 14px 10px;
+  min-height: 38px;
+  border-radius: 11px;
 }
 .clipnest-tabs {
-  margin: 0 6px 6px 6px;
+  margin: 0 12px 8px;
 }
 .clipnest-tab {
-  padding: 2px 8px;
+  padding: 3px 8px;
+  min-height: 24px;
   border-radius: 10px;
   margin: 0 2px;
 }
@@ -306,14 +324,16 @@ window.clipnest-window {
 .clipnest-list > row {
   background-color: transparent;
   border-radius: 12px;
-  margin: 1px 8px 3px 8px;
-  padding: 3px 2px;
+  margin: 2px 12px;
+  padding: 4px 2px;
+  border: 1px solid transparent;
 }
 .clipnest-list > row:hover {
   background-color: @clipnest_hover;
 }
 .clipnest-list > row:selected {
   background-color: @clipnest_selected;
+  border-color: alpha(@clipnest_accent, 0.30);
 }
 .clipnest-list > row:selected label {
   color: @clipnest_on_selected;
@@ -334,8 +354,11 @@ window.clipnest-window {
   margin: 8px 16px 2px 16px;
 }
 .clipnest-kind {
-  opacity: 0.9;
-  margin: 0 2px;
+  color: @clipnest_accent;
+  background: @clipnest_hover;
+  border-radius: 8px;
+  min-width: 30px;
+  min-height: 30px;
 }
 .clipnest-kind image {
   -gtk-icon-size: 16px;
@@ -382,25 +405,24 @@ window.clipnest-window {
 }
 .clipnest-empty-title {
   font-weight: 700;
-  opacity: 0.75;
 }
 .clipnest-empty-body {
-  opacity: 0.55;
-  font-size: 0.9em;
+  color: @clipnest_dim;
 }
 .clipnest-empty {
-  padding: 34px 22px;
+  padding: 30px 24px;
 }
 .clipnest-footer {
-  margin: 2px 14px 10px 14px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid @clipnest_border;
 }
 .clipnest-hint {
-  opacity: 0.6;
+  color: @clipnest_dim;
   font-size: 0.82em;
 }
 .clipnest-keys {
-  opacity: 0.45;
-  font-size: 0.76em;
+  color: @clipnest_dim;
+  font-size: 0.82em;
 }
 ";
 
@@ -456,6 +478,10 @@ struct Ui {
     footer: gtk::Label,
     /// The keys line under it, which changes when nothing can be pasted yet.
     hint: gtk::Label,
+    capture_label: gtk::Label,
+    pause: gtk::Button,
+    revealed: Cell<Option<usize>>,
+    dialog_open: Cell<bool>,
     /// The context-menu actions, by name, so the menu can enable and disable
     /// them for the row it was opened on.
     actions: RefCell<HashMap<String, gio::SimpleAction>>,
@@ -576,11 +602,12 @@ pub enum Refusal {
     SkippedApp,
     /// SQLite could not save the clipboard entry.
     StorageError,
+    CapturePaused,
 }
 
 impl Refusal {
     /// Every reason, in the order the counters and the report use.
-    const ALL: [Refusal; 7] = [
+    const ALL: [Refusal; 8] = [
         Refusal::TextTooBig,
         Refusal::ImageTooBig,
         Refusal::Undecodable,
@@ -588,6 +615,7 @@ impl Refusal {
         Refusal::Empty,
         Refusal::SkippedApp,
         Refusal::StorageError,
+        Refusal::CapturePaused,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -599,6 +627,7 @@ impl Refusal {
             Refusal::Empty => "empty",
             Refusal::SkippedApp => "skipped-app",
             Refusal::StorageError => "storage-error",
+            Refusal::CapturePaused => "capture-paused",
         }
     }
 }
@@ -663,12 +692,13 @@ struct Daemon {
     panel: RefCell<Option<Rc<Ui>>>,
     /// Payloads the extension sent and we did not keep.
     refusals: Refusals,
+    pause_until: Cell<i64>,
 }
 
 impl Daemon {
     /// The panel, built on first use. `None` only outside a graphical session,
     /// where there is no display to draw on.
-    fn panel(&self) -> Option<Rc<Ui>> {
+    fn panel(self: &Rc<Self>) -> Option<Rc<Ui>> {
         if let Some(panel) = self.panel.borrow().as_ref() {
             return Some(panel.clone());
         }
@@ -692,7 +722,11 @@ impl Daemon {
     fn refresh_panel(&self) {
         if let Some(panel) = self.existing_panel() {
             if panel.window.is_visible() {
+                let selected = selected_pos(&panel).and_then(|pos| item_id_at(&panel, pos));
                 refresh(&panel);
+                if let Some(position) = selected.and_then(|id| item_position(&panel, id)) {
+                    select_pos(&panel, position);
+                }
             } else {
                 panel.dirty.set(true);
             }
@@ -726,6 +760,38 @@ impl Daemon {
         })?;
         self.refresh_panel();
         Ok(())
+    }
+
+    fn capture_remaining(&self) -> u64 {
+        (self.pause_until.get().saturating_sub(now_ms()).max(0) as u64).div_ceil(1000)
+    }
+
+    fn refuse_while_paused(&self) -> Result<(), Refusal> {
+        if self.capture_remaining() > 0 {
+            self.refusals.record(Refusal::CapturePaused);
+            return Err(Refusal::CapturePaused);
+        }
+        Ok(())
+    }
+
+    fn set_capture_pause(&self, minutes: u32) -> Result<u64, String> {
+        if minutes > MAX_PAUSE_MINUTES {
+            return Err(format!("pause must be 0–{MAX_PAUSE_MINUTES} minutes"));
+        }
+        let until = if minutes == 0 {
+            0
+        } else {
+            now_ms() + i64::from(minutes) * 60_000
+        };
+        self.store
+            .set_capture_pause(until)
+            .map_err(|err| err.to_string())?;
+        self.pause_until.set(until);
+        let remaining = self.capture_remaining();
+        if let Some(ui) = self.existing_panel() {
+            update_capture_status(&ui, remaining);
+        }
+        Ok(remaining)
     }
 
     /// Re-reads the settings file and puts the new limits to work at once.
@@ -783,17 +849,25 @@ fn setup_startup(app: &adw::Application) {
     // widget in the panel, reads it when it is drawn.
     i18n::set(i18n::resolve(store.config().language));
 
+    let pause_until = match store.capture_pause_until() {
+        Ok(until) => until,
+        Err(err) => {
+            eprintln!("clipnest: cannot read the capture pause: {err}");
+            std::process::exit(1);
+        }
+    };
     let daemon = Rc::new(Daemon {
         app: app.clone(),
         store: Rc::new(store),
         panel: RefCell::new(None),
         refusals: Refusals::default(),
+        pause_until: Cell::new(pause_until),
     });
     register_dbus(&daemon);
 }
 
 /// Builds the panel: the only part of the daemon that needs a display.
-fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
+fn build_panel(daemon: &Rc<Daemon>) -> Option<Rc<Ui>> {
     let display = match gdk::Display::default() {
         Some(display) => display,
         None => {
@@ -816,7 +890,7 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     window_direction();
 
     let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some(t("Search the history")));
+    search.set_placeholder_text(Some(t("Search history and snippets")));
     search.add_css_class("clipnest-search");
 
     let (tabstrip, tabs) = tab_bar();
@@ -852,8 +926,29 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     status.append(&footer);
     status.append(&hint);
 
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    toolbar.add_css_class("clipnest-toolbar");
+    let title_group = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    title_group.set_hexpand(true);
+    let title = gtk::Label::new(Some(t("Clipboard history")));
+    title.set_xalign(0.0);
+    title.add_css_class("clipnest-window-title");
+    let capture_label = gtk::Label::new(None);
+    capture_label.set_xalign(0.0);
+    capture_label.add_css_class("clipnest-capture");
+    title_group.append(&title);
+    title_group.append(&capture_label);
+    toolbar.append(&title_group);
+    let pause = toolbar_button("media-playback-pause-symbolic", t("Pause capture"));
+    let settings = toolbar_button("emblem-system-symbolic", t("Open settings (Ctrl+,)"));
+    let close = toolbar_button("window-close-symbolic", t("Close panel (Esc)"));
+    toolbar.append(&pause);
+    toolbar.append(&settings);
+    toolbar.append(&close);
+
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.add_css_class("clipnest-panel");
+    panel.append(&toolbar);
     panel.append(&search);
     panel.append(&tabstrip);
     panel.append(&scroller);
@@ -864,8 +959,8 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         .title(t("Clipboard history"))
         .decorated(false)
         .resizable(false)
-        .default_width(520)
-        .default_height(520)
+        .default_width(560)
+        .default_height(560)
         .content(&panel)
         .build();
     window.add_css_class("clipnest-window");
@@ -875,6 +970,8 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     menu.append(Some(t("Copy")), Some("win.copy"));
     menu.append(Some(t("Copy as plain text")), Some("win.plain"));
     menu.append(Some(t("Preview")), Some("win.preview"));
+    menu.append(Some(t("Toggle credential visibility")), Some("win.reveal"));
+    menu.append(Some(t("Save as snippet")), Some("win.snippet"));
     menu.append(Some(t("Pin / unpin")), Some("win.pin"));
     menu.append(Some(t("Delete")), Some("win.delete"));
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
@@ -899,6 +996,10 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
         actions: RefCell::new(HashMap::new()),
         footer,
         hint,
+        capture_label,
+        pause: pause.clone(),
+        revealed: Cell::new(None),
+        dialog_open: Cell::new(false),
         animation: Cell::new(0),
         dirty: Cell::new(false),
     });
@@ -934,7 +1035,57 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
 
     {
         let ui = ui.clone();
-        list.connect_selected_rows_changed(move |_| apply_masking(&ui));
+        list.connect_selected_rows_changed(move |_| {
+            ui.revealed.set(None);
+            apply_masking(&ui);
+        });
+    }
+
+    {
+        let daemon = Rc::downgrade(daemon);
+        pause.connect_clicked(move |_| {
+            if let Some(daemon) = daemon.upgrade() {
+                if let Some(ui) = daemon.existing_panel() {
+                    let minutes = if daemon.capture_remaining() > 0 {
+                        0
+                    } else {
+                        DEFAULT_PAUSE_MINUTES
+                    };
+                    if let Err(err) = daemon.set_capture_pause(minutes) {
+                        ui.hint.set_text(&err);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ui);
+        settings.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                open_settings(&ui);
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ui);
+        close.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                hide_panel(&ui);
+            }
+        });
+    }
+    update_capture_status(&ui, daemon.capture_remaining());
+    {
+        let daemon = Rc::downgrade(daemon);
+        let _ = glib::timeout_add_seconds_local(1, move || {
+            let Some(daemon) = daemon.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if let Some(ui) = daemon.existing_panel().filter(|ui| ui.window.is_visible()) {
+                update_capture_status(&ui, daemon.capture_remaining());
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     // The theme can change while the daemon runs (`gsettings set …
@@ -953,7 +1104,7 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
             if window.is_visible() && !window.is_active() {
                 if let Some(ui) = weak.upgrade() {
                     // A context menu can take focus from its own panel on X11.
-                    if !ui.popover.is_visible() {
+                    if !ui.popover.is_visible() && !ui.dialog_open.get() {
                         hide_panel(&ui);
                     }
                 } else {
@@ -993,6 +1144,63 @@ fn build_panel(daemon: &Daemon) -> Option<Rc<Ui>> {
     select_tab(&ui, ui.store.config().default_tab);
     rebuild(&ui, "");
     Some(ui)
+}
+
+fn toolbar_button(icon: &str, label: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some(label));
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button
+}
+
+fn update_capture_status(ui: &Ui, seconds: u64) {
+    let paused = seconds > 0;
+    let status = if paused {
+        format!(
+            "{} · {:02}:{:02}",
+            t("Capture paused"),
+            seconds / 60,
+            seconds % 60
+        )
+    } else {
+        t("Recording clipboard").to_string()
+    };
+    ui.capture_label.set_text(&status);
+    let (icon, label) = if paused {
+        ("media-playback-start-symbolic", t("Resume capture"))
+    } else {
+        ("media-playback-pause-symbolic", t("Pause capture"))
+    };
+    if ui.pause.icon_name().as_deref() != Some(icon) {
+        ui.pause.set_icon_name(icon);
+        ui.pause.set_tooltip_text(Some(label));
+        ui.pause
+            .update_property(&[gtk::accessible::Property::Label(label)]);
+        if paused {
+            ui.pause.add_css_class("paused");
+            ui.capture_label.add_css_class("paused");
+        } else {
+            ui.pause.remove_css_class("paused");
+            ui.capture_label.remove_css_class("paused");
+        }
+    }
+}
+
+fn open_settings(ui: &Rc<Ui>) {
+    let launched = std::env::current_exe()
+        .map_err(|err| err.to_string())
+        .and_then(|exe| {
+            gio::Subprocess::newv(
+                &[exe.as_os_str(), std::ffi::OsStr::new("settings")],
+                gio::SubprocessFlags::NONE,
+            )
+            .map_err(|err| err.to_string())
+        });
+    match launched {
+        Ok(_) => hide_panel(ui),
+        Err(err) => ui.hint.set_text(&err),
+    }
 }
 
 /// The tab strip: one toggle per tab, each with its own count.
@@ -1075,7 +1283,7 @@ fn step_tab(ui: &Rc<Ui>, delta: i32) {
 type ActionHandler = fn(&Rc<Ui>, i64);
 
 fn install_actions(window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
-    let actions: [(&str, ActionHandler); 5] = [
+    let actions: [(&str, ActionHandler); 7] = [
         ("copy", |ui, id| {
             let _ = copy_item(ui, id, false);
         }),
@@ -1083,6 +1291,12 @@ fn install_actions(window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
             copy_plain_item(ui, id, false);
         }),
         ("preview", preview_item),
+        ("snippet", save_snippet),
+        ("reveal", |ui, id| {
+            if let Some(position) = item_position(ui, id) {
+                reveal_row(ui, position);
+            }
+        }),
         ("pin", toggle_pin),
         ("delete", delete_item),
     ];
@@ -1115,6 +1329,7 @@ fn install_actions(window: &adw::ApplicationWindow, ui: &Rc<Ui>) {
                             // history entries are not things it has.
                             "copy" => copy_snippet(&ui, &snippet, false),
                             "plain" => copy_snippet(&ui, &snippet, true),
+                            "reveal" => reveal_row(&ui, position),
                             _ => {}
                         }
                     }
@@ -1363,6 +1578,16 @@ fn register_dbus(daemon: &Rc<Daemon>) {
                         daemon.refresh_panel_now();
                         invocation.return_value(None);
                     }
+                    "CaptureStatus" => {
+                        invocation.return_value(Some(&one(daemon.capture_remaining())));
+                    }
+                    "SetCapturePause" => {
+                        let minutes = params.child_get::<u32>(0);
+                        match daemon.set_capture_pause(minutes) {
+                            Ok(remaining) => invocation.return_value(Some(&one(remaining))),
+                            Err(err) => invocation.return_dbus_error("dev.clipnest.Daemon.PauseFailed", &err),
+                        }
+                    }
                     // The settings window and `clipnest reload` come through
                     // here. Without it an edited setting would look saved and
                     // change nothing until the service was restarted, which is
@@ -1532,6 +1757,7 @@ fn panel_limit(value: &glib::Variant) -> i64 {
 /// caller is the one that can tell the user, and a refusal the caller cannot see
 /// is a copy that disappeared without a trace.
 fn store_text(daemon: &Daemon, text: &str, application: &str) -> Result<(), Refusal> {
+    daemon.refuse_while_paused()?;
     let config = daemon.store.config();
     if text.is_empty() {
         return Err(daemon.refuse(Refusal::Empty, "an empty text"));
@@ -1562,6 +1788,7 @@ fn store_image(
     data: Vec<u8>,
     application: &str,
 ) -> Result<(), Refusal> {
+    daemon.refuse_while_paused()?;
     let config = daemon.store.config();
     if data.is_empty() {
         return Err(daemon.refuse(Refusal::Empty, "an empty image"));
@@ -1642,6 +1869,26 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
                     pin_selected(ui);
                     return glib::Propagation::Stop;
                 }
+                'p' => {
+                    ui.pause.emit_clicked();
+                    return glib::Propagation::Stop;
+                }
+                's' if !shift => {
+                    if let Some(id) = selected_pos(ui).and_then(|pos| item_id_at(ui, pos)) {
+                        save_snippet(ui, id);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                'r' if !shift => {
+                    if let Some(position) = selected_pos(ui) {
+                        reveal_row(ui, position);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                ',' => {
+                    open_settings(ui);
+                    return glib::Propagation::Stop;
+                }
                 // Ctrl+Shift+V: the paste that drops formatting in every other
                 // application, so it is the same key here.
                 'v' if shift => {
@@ -1681,7 +1928,11 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
             hide_panel(ui);
             glib::Propagation::Stop
         }
-        gdk::Key::Return | gdk::Key::KP_Enter => {
+        gdk::Key::Return | gdk::Key::KP_Enter
+            if gtk::prelude::GtkWindowExt::focus(&ui.window).is_none_or(|focus| {
+                focus.is_ancestor(&ui.search) || focus.is::<gtk::ListBoxRow>()
+            }) =>
+        {
             if let Some(row) = ui.list.selected_row() {
                 activate_pos(ui, row.index() as usize, true);
             }
@@ -1689,22 +1940,6 @@ fn on_key(ui: &Rc<Ui>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propaga
         }
         gdk::Key::Delete => {
             delete_selected(ui);
-            glib::Propagation::Stop
-        }
-        // Backspace belongs to whatever the user is typing in the search box.
-        // The only way a row can be under it is a mouse click that focused the
-        // row; the keyboard cannot get there, see `Tab` below.
-        gdk::Key::BackSpace if !ui.search.has_focus() => {
-            delete_selected(ui);
-            glib::Propagation::Stop
-        }
-        // `Tab` moves the selection instead of handing the focus to a row. The
-        // panel is built around the search box keeping the focus, and a row that
-        // held it would silently swallow everything typed next; Shift+Tab walks
-        // back. Arriving as `ISO_Left_Tab` is how the keyboard reports Shift+Tab.
-        gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
-            let backwards = key == gdk::Key::ISO_Left_Tab || shift;
-            step_selection(ui, if backwards { -1 } else { 1 });
             glib::Propagation::Stop
         }
         gdk::Key::Down => {
@@ -1974,7 +2209,54 @@ fn preview_item(ui: &Rc<Ui>, id: i64) {
     });
     scroller.add_controller(click);
     window.set_content(Some(&scroller));
+    present_dialog(ui, &window);
+}
+
+fn present_dialog(ui: &Rc<Ui>, window: &impl IsA<gtk::Window>) {
+    let window: &gtk::Window = window.as_ref();
+    ui.dialog_open.set(true);
+    let weak = Rc::downgrade(ui);
+    window.connect_destroy(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.dialog_open.set(false);
+        }
+    });
     window.present();
+}
+
+fn save_snippet(ui: &Rc<Ui>, id: i64) {
+    let Some(Content::Text(text)) = ui.store.content(id).ok().flatten() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let dialog = adw::MessageDialog::new(Some(&ui.window), Some(t("Save as snippet")), None);
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some(t("Snippet name")));
+    entry.set_max_length(60);
+    entry.set_activates_default(true);
+    dialog.set_extra_child(Some(&entry));
+    dialog.add_response("cancel", t("Cancel"));
+    dialog.add_response("save", t("Save"));
+    dialog.set_default_response(Some("save"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+    let weak = Rc::downgrade(ui);
+    dialog.connect_response(Some("save"), move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            match ui.store.snippet_add(&entry.text(), &text) {
+                Ok(_) => {
+                    ui.search.set_text("");
+                    select_tab(&ui, Tab::All);
+                    refresh(&ui);
+                    ui.hint.set_text(t("Snippet saved"));
+                }
+                Err(err) => ui.hint.set_text(&err.to_string()),
+            }
+        }
+    });
+    present_dialog(ui, &dialog);
 }
 
 /// Puts an entry back on the clipboard and marks it as used. Needs no window,
@@ -2002,7 +2284,7 @@ fn copy_item(ui: &Rc<Ui>, id: i64, paste: bool) -> Result<(), String> {
 /// The line under the list: the keys, and - when it matters - why picking an
 /// entry will only copy it.
 fn keys_hint(store: &Store) -> String {
-    let keys = t("Ctrl+P pin \u{00b7} Ctrl+Shift+V plain \u{00b7} Alt+1-9 pick \u{00b7} Ctrl+Tab tabs \u{00b7} Esc close");
+    let keys = t("↑↓ Navigate · Ctrl+Tab Filter · Esc Close");
     let config = store.config();
     let shortcut_set = config.paste_key.is_some();
     let keyboard_paste = shortcut_set && config.panel_paste.allows(true);
@@ -2217,6 +2499,7 @@ fn candidate_window(limit: i64) -> i64 {
 }
 
 fn rebuild(ui: &Rc<Ui>, query: &str) {
+    ui.revealed.set(None);
     // The menu belongs to a row in the old list.
     ui.menu_target.borrow_mut().take();
     if ui.popover.parent().is_some() {
@@ -2230,17 +2513,28 @@ fn rebuild(ui: &Rc<Ui>, query: &str) {
 
     let config = ui.store.config();
     let limit = config.panel_limit;
+    if ui.tab.get() == Tab::Secrets && !config.passwords_tab {
+        select_tab(ui, Tab::All);
+    }
     let tab = ui.tab.get();
 
     // The same call the CLI makes for `--tab`, so the two answer alike.
     let (mut items, tally) = browse(&ui.store, query, limit, tab);
     update_tabs(ui, &tally, &config);
 
-    // Snippets are the texts a user keeps on hand, so they sit above everything
-    // else - but only in the plain view: a tab that filters by kind is a question
-    // about the history, and a search is a question about content.
-    let snippets = if query.trim().is_empty() && matches!(tab, Tab::All | Tab::Pinned) {
-        ui.store.snippets().unwrap_or_default()
+    let snippets = if matches!(tab, Tab::All | Tab::Pinned) {
+        ui.store
+            .snippets()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|snippet| {
+                query.trim().is_empty()
+                    || search::score(&snippet.label, query).is_some()
+                    || search::score(&snippet.text.chars().take(4096).collect::<String>(), query)
+                        .is_some()
+            })
+            .take(if items.is_empty() { limit } else { limit - 1 }.max(0) as usize)
+            .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -2258,7 +2552,7 @@ fn rebuild(ui: &Rc<Ui>, query: &str) {
         pictures.push(None);
         masked_rows.push(None);
         for (index, snippet) in snippets.iter().enumerate() {
-            let (row, parts) = build_snippet_row(ui, snippet);
+            let (row, parts) = build_snippet_row(ui, snippet, query, config.mask_secrets);
             ui.list.append(&row);
             slices.push(Slice::Snippet(index));
             pictures.push(parts.picture);
@@ -2305,18 +2599,18 @@ fn rebuild(ui: &Rc<Ui>, query: &str) {
     paint_visible_images(ui);
 }
 
-/// Shows a credential's text only while its row is the selected one.
-///
-/// This is the whole point of `mask_secrets`: a password sitting in a list on a
-/// screen someone else can see is a password given away, and the entry is still
-/// one click from being copied. The row that is selected shows its real text,
-/// because selecting it is the deliberate act.
+fn reveal_row(ui: &Rc<Ui>, position: usize) {
+    let reveal = (ui.revealed.get() != Some(position)).then_some(position);
+    ui.revealed.set(reveal);
+    apply_masking(ui);
+}
+
 fn apply_masking(ui: &Rc<Ui>) {
-    let selected = selected_pos(ui);
+    let revealed = ui.revealed.get();
     let masked = ui.masked.borrow();
     for (position, row) in masked.iter().enumerate() {
         let Some(row) = row else { continue };
-        let reveal = selected == Some(position);
+        let reveal = revealed == Some(position);
         let wanted = if reveal { &row.shown } else { &row.hidden };
         if row.label.text() != wanted.as_str() {
             row.label.set_markup(wanted);
@@ -2405,11 +2699,6 @@ fn append_empty(ui: &Rc<Ui>, query: &str, tab: Tab) {
             t("No matches"),
             t("Try fewer letters: the search also matches a near miss, and Persian and Arabic spellings are treated as one"),
         )
-    } else if !ui.store.config().skip_apps.is_empty() {
-        (
-            t("Nothing is in this tab"),
-            t("Copies from the applications you listed as private are never recorded"),
-        )
     } else if tab == Tab::All {
         (
             t("Clipboard history is empty"),
@@ -2432,8 +2721,41 @@ fn append_empty(ui: &Rc<Ui>, query: &str, tab: Tab) {
     message.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     message.set_lines(3);
     message.set_justify(gtk::Justification::Center);
+    let icon = gtk::Image::from_icon_name(if query.trim().is_empty() {
+        "edit-paste-symbolic"
+    } else {
+        "system-search-symbolic"
+    });
+    icon.set_pixel_size(36);
+    icon.add_css_class("clipnest-kind");
+    icon.set_halign(gtk::Align::Center);
+    empty.append(&icon);
     empty.append(&heading);
     empty.append(&message);
+    if !query.trim().is_empty() || tab != Tab::All {
+        let clear = !query.trim().is_empty();
+        let button = gtk::Button::with_label(if clear {
+            t("Clear search")
+        } else {
+            t("Show all history")
+        });
+        button.set_halign(gtk::Align::Center);
+        button.add_css_class("pill");
+        button.set_margin_top(6);
+        let weak = Rc::downgrade(ui);
+        button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if clear {
+                    ui.search.set_text("");
+                } else {
+                    select_tab(&ui, Tab::All);
+                    refresh(&ui);
+                }
+                ui.search.grab_focus();
+            }
+        });
+        empty.append(&button);
+    }
 
     let row = gtk::ListBoxRow::new();
     row.set_selectable(false);
@@ -2463,7 +2785,12 @@ fn category_tooltip(category: Category) -> &'static str {
 }
 
 /// One saved snippet, drawn like an entry but marked as one.
-fn build_snippet_row(ui: &Rc<Ui>, snippet: &Snippet) -> (gtk::ListBoxRow, RowParts) {
+fn build_snippet_row(
+    ui: &Rc<Ui>,
+    snippet: &Snippet,
+    query: &str,
+    mask_secrets: bool,
+) -> (gtk::ListBoxRow, RowParts) {
     let row = gtk::ListBoxRow::new();
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     content.set_margin_top(6);
@@ -2477,16 +2804,38 @@ fn build_snippet_row(ui: &Rc<Ui>, snippet: &Snippet) -> (gtk::ListBoxRow, RowPar
     icon.set_tooltip_text(Some(t("saved snippet")));
     content.append(&icon);
 
+    let preview = snippet.preview();
+    let masked = mask_secrets && kind::classify(false, &preview).is_secret();
+    let title = if masked {
+        t("Hidden credential")
+    } else {
+        &snippet.label
+    };
+    let visible_preview = search::markup(&preview, &search::highlight_ranges(&preview, query));
+    let hidden_preview = search::markup(&kind::mask(&preview), &[]);
     let label = gtk::Label::new(None);
-    label.set_markup(&search::markup(&snippet.preview(), &[]));
+    label.set_markup(if masked {
+        &hidden_preview
+    } else {
+        &visible_preview
+    });
     label.set_xalign(0.0);
     label.set_hexpand(true);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    content.append(&label);
-
-    let name = gtk::Label::new(Some(&snippet.label));
-    name.add_css_class("clipnest-meta");
-    content.append(&name);
+    let name = gtk::Label::new(None);
+    name.set_markup(&search::markup(
+        title,
+        &search::highlight_ranges(title, query),
+    ));
+    name.add_css_class("clipnest-title");
+    name.set_xalign(0.0);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    body.set_hexpand(true);
+    label.add_css_class("clipnest-meta");
+    body.append(&name);
+    body.append(&label);
+    content.append(&body);
 
     // The position is read from the row itself when the menu is opened, because
     // the list is rebuilt while it is up: an index remembered now would be the
@@ -2508,7 +2857,17 @@ fn build_snippet_row(ui: &Rc<Ui>, snippet: &Snippet) -> (gtk::ListBoxRow, RowPar
         "A saved snippet: picking it copies it without touching the history",
     )));
     row.set_child(Some(&content));
-    (row, RowParts::default())
+    (
+        row,
+        RowParts {
+            picture: None,
+            masked: masked.then_some(Masked {
+                label,
+                shown: visible_preview,
+                hidden: hidden_preview,
+            }),
+        },
+    )
 }
 
 fn build_row(
@@ -2654,7 +3013,7 @@ fn build_row(
     }
     if masked {
         tooltip.push('\n');
-        tooltip.push_str(t("Select this row to show it"));
+        tooltip.push_str(t("Press Ctrl+R to show or hide this credential"));
     }
     row.set_tooltip_text(Some(&tooltip));
     row.set_child(Some(&content));
@@ -2717,6 +3076,14 @@ fn open_menu(ui: &Rc<Ui>, position: usize, x: f64, y: f64) {
     let is_history = item_id_at(ui, position).is_some();
     for (name, enabled) in [
         ("preview", is_image),
+        ("snippet", is_history && !is_image),
+        (
+            "reveal",
+            ui.masked
+                .borrow()
+                .get(position)
+                .is_some_and(Option::is_some),
+        ),
         ("pin", is_history),
         ("delete", is_history),
         ("plain", !is_image),
@@ -2899,6 +3266,8 @@ pub fn human_bytes(bytes: i64) -> String {
 }
 
 fn show(ui: &Rc<Ui>, token: &str) {
+    ui.revealed.set(None);
+    apply_masking(ui);
     // The permission may have been granted since the panel was last opened.
     set_hint(&ui.hint, &ui.store);
     // Clearing the search box rebuilds the list by itself when there was a query

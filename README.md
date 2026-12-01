@@ -9,19 +9,19 @@ or paste it.
 
 ## نصب و راه‌اندازی
 
-بستهٔ مناسب معماری و فایل `SHA256SUMS` را از [آخرین انتشار](https://github.com/imaneliasy549-oss/clipnest/releases/latest)
-دانلود کن. روی Ubuntu و Debian از بستهٔ `.deb` استفاده کن.
+در نشست GNOME، نصب‌کننده را دانلود و با حساب عادی اجرا کن:
 
 ```bash
-sha256sum --check SHA256SUMS --ignore-missing
-sudo apt install ./clipnest_<version>-1_amd64.deb
-clipnest setup
+curl -fLo clipnest-install.sh https://github.com/imaneliasy549-oss/clipnest/releases/latest/download/install.sh
+sh clipnest-install.sh
 ```
 
-نام فایل را با بستهٔ دانلودشده عوض کن. بعد یک‌بار از نشست GNOME خارج و دوباره وارد شو
-تا اکستنشن بارگذاری شود. `clipnest doctor` وضعیت نصب را بررسی می‌کند.
+نصب‌کننده بستهٔ متناسب با دستگاه را دریافت می‌کند، چک‌سام را می‌سنجد و میانبر GNOME
+را تنظیم می‌کند. اگر بستهٔ آماده با سیستم سازگار نباشد، می‌تواند با Rust از سورس بسازد.
+یک‌بار از نشست GNOME خارج و دوباره وارد شو و ClipNest را از منوی برنامه‌ها یا با
+`Super+Shift+V` باز کن.
 
-برای RPM، Arch، بستهٔ قابل حمل و نصب از سورس، [راهنمای نصب](docs/INSTALL.md) را ببین.
+برای نصب وابستگی‌ها با مدیر بسته، نصب از سورس و بسته‌های DEB، RPM و Arch، [راهنمای نصب](docs/INSTALL.md) را ببین.
 
 ## استفاده
 
@@ -31,7 +31,10 @@ clipnest setup
 | انتخاب مورد | `Enter`، کلیک یا `Alt+1` تا `Alt+9` |
 | کپی به‌صورت متن ساده | `Ctrl+Shift+V` |
 | پین یا حذف مورد | `Ctrl+P` یا `Delete` |
-| تنظیم رفتار پیست، میانبر و زبان | `clipnest settings` |
+| ذخیرهٔ متن انتخاب‌شده به‌عنوان متن آماده | `Ctrl+S` |
+| توقف یا ازسرگیری ثبت | دکمهٔ بالای پنل یا `Ctrl+Shift+P` |
+| نمایش موقت اعتبارنامه | `Ctrl+R` |
+| تنظیم رفتار پیست، میانبر و زبان | دکمهٔ تنظیمات یا `Ctrl+,` |
 | گرفتن مجوز پیست خودکار | `clipnest paste-access` |
 | فهرست دستورها | `clipnest help` |
 

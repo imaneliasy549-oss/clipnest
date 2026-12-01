@@ -14,6 +14,24 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 uuid=clipnest@clipnest.dev
 
+if ! "$here/bin/clipnest" version; then
+    printf '%s\n' 'ClipNest could not start. Check GTK 4, libadwaita, SQLite and libc, or build from source.' >&2
+    exit 1
+fi
+case "${1:-}" in
+    --check) exit 0 ;;
+    '') ;;
+    *) printf '%s\n' 'usage: ./install.sh [--check]' >&2; exit 2 ;;
+esac
+if [ "$(id -u)" -eq 0 ]; then
+    printf '%s\n' 'Run the installer as the desktop user.' >&2
+    exit 1
+fi
+if [ -x /usr/bin/clipnest ]; then
+    printf '%s\n' 'ClipNest is installed system-wide. Update that package through your package manager.' >&2
+    exit 1
+fi
+
 xdg() {
     # $1: variable name, $2: the ~/.local default for it.
     eval "value=\${$1:-}"
@@ -44,11 +62,16 @@ install -d "$(dirname "$bin")" \
     "$config/systemd/user" \
     "$data/gnome-shell/extensions/$uuid"
 
-install -m755 "$here/bin/clipnest" "$bin"
+staged=$(mktemp "$bin.XXXXXX")
+trap 'rm -f -- "$staged"' EXIT
+trap 'exit 1' HUP INT TERM
+install -m755 "$here/bin/clipnest" "$staged"
+mv -f "$staged" "$bin"
 install -m644 "$here/data/clipnest.service" "$config/systemd/user/clipnest.service"
 # The D-Bus activation file names the binary that starts the daemon, so its path
 # is filled in here instead of being guessed at build time.
-sed "s|@BIN@|$bin|" "$here/data/dev.clipnest.Daemon.service" \
+escaped_bin=$(printf '%s' "$bin" | sed 's/[\\"]/\\&/g; s/[\\&|]/\\&/g')
+sed "s|@BIN@|\"$escaped_bin\"|" "$here/data/dev.clipnest.Daemon.service" \
     > "$data/dbus-1/services/dev.clipnest.Daemon.service"
 install -m644 "$here/data/gnome-shell/$uuid/metadata.json" \
     "$here/data/gnome-shell/$uuid/extension.js" \
@@ -61,7 +84,7 @@ install -Dm644 "$here/data/gnome-shell/$uuid/lib/clipboard.js" \
 # for the same reason as the D-Bus service above: there is no /usr/bin/clipnest
 # in an installation that lives in $HOME.
 install -d "$data/applications"
-sed "s|/usr/bin/clipnest|$bin|" "$here/data/clipnest.desktop" \
+sed "s|/usr/bin/clipnest|\"$escaped_bin\"|" "$here/data/clipnest.desktop" \
     > "$data/applications/clipnest.desktop"
 install -d "$data/icons/hicolor/scalable/apps"
 install -m644 "$here/data/dev.clipnest.Panel.svg" \
@@ -75,11 +98,13 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
 fi
 
-# The extension, the shortcut, the service, and - if auto-paste is on - the
-# permission question. All of it lives in the binary so both the tarball and the
-# package finish in exactly the same state.
-"$bin" setup
+# Set up the current GNOME account. Paste access is requested on demand.
+if ! "$bin" setup --no-paste-prompt; then
+    printf 'Files were installed. In a GNOME desktop session run:\n  "%s" setup --no-paste-prompt\n' "$bin" >&2
+    exit 1
+fi
 
 echo
 echo "ClipNest is installed. Log out and back in once so gnome-shell loads the"
-echo "extension, then run: $bin doctor"
+echo "extension. Open ClipNest from the app menu or use Super+Shift+V."
+echo "Check the installation with: \"$bin\" doctor"

@@ -78,6 +78,9 @@ jobs:
           dpkg-deb --info dist/ubuntu-*/*.deb
           dpkg-deb --contents dist/ubuntu-*/*.deb
           bash packaging/tests/install-smoke.sh --no-install dist/ubuntu-*/*.deb
+          mkdir -p "${RUNNER_TEMP}/clipnest-tarcheck"
+          tar -xzf dist/tarball/*.tar.gz -C "${RUNNER_TEMP}/clipnest-tarcheck"
+          sh "${RUNNER_TEMP}"/clipnest-tarcheck/*/install.sh --check
 
       - uses: actions/upload-artifact@v4
         with:
@@ -187,6 +190,7 @@ jobs:
                -o -name 'PKGBUILD' -o -name 'clipnest.spec' \) \
             -exec cp {} release/ \;
           cp packaging/dist-README.md release/README.md
+          cp packaging/install.sh release/install.sh
           cd release
           sha256sum * > SHA256SUMS
           ls -lh

@@ -374,7 +374,7 @@ export default class ClipNestExtension extends Extension {
                     }
                     this._warnedDaemon = false;
                     const reason = refusalOf(reply);
-                    if (reason)
+                    if (reason && reason !== 'capture-paused')
                         this._reportRefusal(delivery.key, reason);
                 });
         } catch (e) {

@@ -67,7 +67,13 @@ const CREATE_SNIPPETS: &str = "
 /// it without any further ceremony.
 fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_ITEMS)?;
-    conn.execute_batch(CREATE_SNIPPETS)
+    conn.execute_batch(CREATE_SNIPPETS)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS capture_pause (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            until_ms INTEGER NOT NULL
+         );",
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,6 +730,27 @@ impl Store {
             > 0)
     }
 
+    pub fn capture_pause_until(&self) -> rusqlite::Result<i64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT until_ms FROM capture_pause WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn set_capture_pause(&self, until_ms: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO capture_pause (id, until_ms) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET until_ms = excluded.until_ms",
+            [until_ms],
+        )?;
+        Ok(())
+    }
+
     fn page_count(&self) -> i64 {
         self.conn
             .query_row("PRAGMA page_count", [], |row| row.get(0))
@@ -1371,6 +1398,20 @@ mod tests {
         assert_eq!(store.stats().unwrap().0, 2);
         let listed = store.list("", 10).unwrap();
         assert_eq!(listed[0].preview(), "world");
+    }
+
+    #[test]
+    fn capture_pause_survives_reopening_the_database() {
+        let (store, dir) = file_store(Config::default(), "capture-pause");
+        assert_eq!(store.capture_pause_until().unwrap(), 0);
+        store.set_capture_pause(123_456).unwrap();
+        drop(store);
+        let reopened = Store::open_at(&dir.join("history.db"), Config::default()).unwrap();
+        assert_eq!(reopened.capture_pause_until().unwrap(), 123_456);
+        reopened.set_capture_pause(0).unwrap();
+        assert_eq!(reopened.capture_pause_until().unwrap(), 0);
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -387,7 +387,7 @@ pub fn install_extension() -> ExitCode {
 /// The command a custom keybinding should run to open the panel.
 pub fn shortcut_command() -> String {
     match std::env::current_exe() {
-        Ok(path) => format!("{} toggle", path.display()),
+        Ok(path) => format!("{} toggle", glib::shell_quote(path).to_string_lossy()),
         Err(_) => "clipnest toggle".to_string(),
     }
 }
@@ -801,7 +801,12 @@ pub fn setup(binding: Option<&str>) -> ExitCode {
         }
     }
     enable_extension();
-    if setup_shortcut(binding) != ExitCode::SUCCESS {
+    let saved = shortcut_settings()
+        .filter(|(paths, binding, _)| {
+            paths.iter().any(|path| path == SHORTCUT_PATH) && binding_is_valid(binding)
+        })
+        .map(|(_, binding, _)| binding);
+    if setup_shortcut(binding.or(saved.as_deref())) != ExitCode::SUCCESS {
         problems += 1;
     }
     restart_service();
@@ -844,9 +849,12 @@ pub fn setup(binding: Option<&str>) -> ExitCode {
 /// systemd caches unit files, and a package adds them while the user manager is
 /// already running. Without this reload the daemon cannot be started on demand.
 fn restart_service() {
-    if !have("systemctl") {
-        eprintln!("clipnest: systemctl is not on $PATH; start the daemon yourself:");
-        eprintln!("         clipnest daemon");
+    let manager_available = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !manager_available {
+        println!("service: the session bus can start ClipNest on demand");
         return;
     }
     if !command_output("systemctl", &["--user", "daemon-reload"]).is_empty() {
