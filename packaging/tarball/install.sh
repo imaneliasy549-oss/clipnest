@@ -53,6 +53,8 @@ sed "s|@BIN@|$bin|" "$here/data/dev.clipnest.Daemon.service" \
 install -m644 "$here/data/gnome-shell/$uuid/metadata.json" \
     "$here/data/gnome-shell/$uuid/extension.js" \
     "$data/gnome-shell/extensions/$uuid/"
+install -Dm644 "$here/data/gnome-shell/$uuid/lib/clipboard.js" \
+    "$data/gnome-shell/extensions/$uuid/lib/clipboard.js"
 
 # A desktop file and an icon give the panel a name and a picture in the shell's
 # window list; without them it is an anonymous window. Its Exec line is filled in

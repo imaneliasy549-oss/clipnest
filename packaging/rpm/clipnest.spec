@@ -31,7 +31,7 @@ URL:            https://github.com/imaneliasy549-oss/clipnest
 Source0:        clipnest-%{version}-%{_target_cpu}-linux-gnu.tar.gz
 
 Requires:       gtk4 >= 4.8
-Requires:       libadwaita >= 1.0.1
+Requires:       libadwaita >= 1.4
 Requires:       sqlite-libs
 Requires:       glibc >= 2.39
 Recommends:     gnome-shell >= 45
@@ -86,6 +86,8 @@ install -d %{buildroot}%{_datadir}/gnome-shell/extensions/clipnest@clipnest.dev
 install -m644 data/gnome-shell/clipnest@clipnest.dev/metadata.json \
     data/gnome-shell/clipnest@clipnest.dev/extension.js \
     %{buildroot}%{_datadir}/gnome-shell/extensions/clipnest@clipnest.dev/
+install -Dm644 data/gnome-shell/clipnest@clipnest.dev/lib/clipboard.js \
+    %{buildroot}%{_datadir}/gnome-shell/extensions/clipnest@clipnest.dev/lib/clipboard.js
 
 %post
 # The parts that belong to a user's own session cannot be done from here, and
@@ -94,7 +96,7 @@ echo "ClipNest: run 'clipnest setup' once as each user, then log out and back in
 
 %files
 %license LICENSE
-%doc README.md CHANGELOG.md
+%doc README.md CHANGELOG.md docs
 %{_bindir}/clipnest
 %{_userunitdir}/clipnest.service
 %{_datadir}/dbus-1/services/dev.clipnest.Daemon.service
@@ -102,6 +104,7 @@ echo "ClipNest: run 'clipnest setup' once as each user, then log out and back in
 %{_datadir}/icons/hicolor/scalable/apps/dev.clipnest.Panel.svg
 %{_datadir}/gnome-shell/extensions/clipnest@clipnest.dev/metadata.json
 %{_datadir}/gnome-shell/extensions/clipnest@clipnest.dev/extension.js
+%{_datadir}/gnome-shell/extensions/clipnest@clipnest.dev/lib/clipboard.js
 
 %changelog
 

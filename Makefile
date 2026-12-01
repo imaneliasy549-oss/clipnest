@@ -21,7 +21,7 @@ DBUS_SERVICE := $(DBUS_DIR)/dev.clipnest.Daemon.service
 GH       ?= $(shell sed -n 's|^repository *= *"https://github.com/\(.*\)/clipnest".*|\1|p' Cargo.toml | head -1)
 
 # Release artifacts, laid out one directory per target. See dist/README.md once
-# they are built, and RELEASING.md for how a release is made.
+# they are built, and docs/RELEASING.md for how a release is made.
 VERSION  ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 ARCH     ?= $(shell uname -m)
 DEB_ARCH ?= $(shell dpkg --print-architecture)
@@ -227,7 +227,7 @@ clean:
 # the portable tarball, the source tarball - and writes the recipes for the rest
 # (RPM, Arch) plus a note saying which command produces the missing ones. The
 # GitHub workflow does the same on the other architectures and distributions
-# during a release; see RELEASING.md and dist/README.md.
+# during a release; see docs/RELEASING.md and dist/README.md.
 # ---------------------------------------------------------------------------
 dist: check dist-deb dist-tarball dist-source dist-extra dist-notes
 	@cd $(DIST) && find . -type f \
@@ -279,6 +279,7 @@ dist-tarball: build
 	@rm -rf $(DIST)/tarball
 	@mkdir -p $(DIST)/tarball/$(PORTABLE)/bin \
 	          $(DIST)/tarball/$(PORTABLE)/data/deb \
+	          $(DIST)/tarball/$(PORTABLE)/docs \
 	          $(DIST)/tarball/$(PORTABLE)/data/gnome-shell/$(EXT_UUID)
 	install -m755 target/release/clipnest $(DIST)/tarball/$(PORTABLE)/bin/clipnest
 	install -m644 data/clipnest.service data/dbus/dev.clipnest.Daemon.service \
@@ -295,6 +296,7 @@ dist-tarball: build
 	install -m755 packaging/tarball/install.sh packaging/tarball/uninstall.sh \
 	                $(DIST)/tarball/$(PORTABLE)/
 	install -m644 README.md CHANGELOG.md LICENSE $(DIST)/tarball/$(PORTABLE)/
+	install -m644 docs/*.md $(DIST)/tarball/$(PORTABLE)/docs/
 	@cd $(DIST)/tarball && tar czf $(PORTABLE).tar.gz $(PORTABLE) && rm -rf $(PORTABLE)
 	@echo "packaged $(DIST)/tarball/$(PORTABLE).tar.gz"
 
@@ -306,7 +308,7 @@ dist-source:
 	tar czf $(DIST)/source/clipnest-$(VERSION).tar.gz \
 	    --transform 's,^,clipnest-$(VERSION)/,' \
 	    Cargo.toml Cargo.lock Makefile README.md CHANGELOG.md LICENSE \
-	    RELEASING.md src extension data debian packaging .github
+	    docs src extension data debian packaging .github
 	@echo "packaged $(DIST)/source/clipnest-$(VERSION).tar.gz"
 
 # The recipes for the distributions this machine cannot package for, with the
@@ -420,8 +422,8 @@ preflight:
 		echo "  [FAIL] Cargo.toml still has homepage commented out"; \
 		echo "         make set-github GH=<your github account>"; ok=0; \
 	fi; \
-	if grep -rqs 'github\.com/USERNAME' README.md RELEASING.md packaging Cargo.toml; then \
-		echo "  [FAIL] github.com/USERNAME is still in README/RELEASING/packaging"; ok=0; \
+	if grep -rqs 'github\.com/USERNAME' README.md docs packaging Cargo.toml; then \
+		echo "  [FAIL] github.com/USERNAME is still in the documentation or package metadata"; ok=0; \
 	else echo "  [ok]   no USERNAME placeholder left in the metadata"; fi; \
 	deb=$$(ls $(DIST)/ubuntu-*/clipnest_$(VERSION)-1_*.deb 2>/dev/null | head -1); \
 	if [ -z "$$deb" ]; then \
@@ -473,10 +475,10 @@ set-github:
 # single quotes the shell keeps `\` and the newline literally, and sed then reads
 # them as part of the script ("unterminated address regex") - which is exactly how
 # the Cargo.toml half of this target used to fail: it had already rewritten the
-# spec, the PKGBUILD and RELEASING.md with the account name and left Cargo.toml
+# spec, the PKGBUILD and release guide with the account name and left Cargo.toml
 # untouched, half a release.
 	@sed -i -e 's|github\.com/USERNAME|github.com/$(GH)|g' \
-		README.md RELEASING.md packaging/rpm/clipnest.spec packaging/arch/PKGBUILD
+		README.md docs/*.md packaging/rpm/clipnest.spec packaging/arch/PKGBUILD
 	@sed -i -e 's|^# homepage = .*|homepage = "https://github.com/$(GH)/clipnest"|' \
 		-e 's|^# repository = .*|repository = "https://github.com/$(GH)/clipnest"|' \
 		Cargo.toml

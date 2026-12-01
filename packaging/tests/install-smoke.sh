@@ -67,7 +67,8 @@ for path in \
     ./usr/share/gnome-shell/extensions/clipnest@clipnest.dev/metadata.json \
     ./usr/share/gnome-shell/extensions/clipnest@clipnest.dev/extension.js \
     ./usr/share/gnome-shell/extensions/clipnest@clipnest.dev/lib/clipboard.js \
-    ./usr/share/doc/clipnest/README.md
+    ./usr/share/doc/clipnest/README.md \
+    ./usr/share/doc/clipnest/docs/USAGE.md
 do
     case "$contents" in
         *"$path"*) pass "$path" ;;

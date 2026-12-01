@@ -1,6 +1,6 @@
 [package]
 name = "clipnest"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Minimal keyboard-driven clipboard history for GNOME on Wayland"
 license = "MIT"
@@ -84,5 +84,6 @@ assets = [
     ["data/icons/hicolor/scalable/apps/dev.clipnest.Panel.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
     ["README.md", "usr/share/doc/clipnest/", "644"],
     ["CHANGELOG.md", "usr/share/doc/clipnest/", "644"],
+    ["docs/*.md", "usr/share/doc/clipnest/docs/", "644"],
 ]
 maintainer-scripts = "debian"

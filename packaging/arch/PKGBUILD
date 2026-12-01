@@ -64,8 +64,11 @@ package() {
     install -d "$pkgdir/usr/share/gnome-shell/extensions/clipnest@clipnest.dev"
     install -m644 extension/metadata.json extension/extension.js \
         "$pkgdir/usr/share/gnome-shell/extensions/clipnest@clipnest.dev/"
+    install -Dm644 extension/lib/clipboard.js \
+        "$pkgdir/usr/share/gnome-shell/extensions/clipnest@clipnest.dev/lib/clipboard.js"
 
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-    install -d "$pkgdir/usr/share/doc/$pkgname"
+    install -d "$pkgdir/usr/share/doc/$pkgname/docs"
     install -m644 README.md CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/"
+    install -m644 docs/*.md "$pkgdir/usr/share/doc/$pkgname/docs/"
 }

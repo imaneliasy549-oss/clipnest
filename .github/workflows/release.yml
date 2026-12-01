@@ -77,6 +77,7 @@ jobs:
         run: |
           dpkg-deb --info dist/ubuntu-*/*.deb
           dpkg-deb --contents dist/ubuntu-*/*.deb
+          bash packaging/tests/install-smoke.sh --no-install dist/ubuntu-*/*.deb
 
       - uses: actions/upload-artifact@v4
         with:
@@ -136,6 +137,7 @@ jobs:
           mv dist/rpm/*/*.rpm dist/
           rm -rf dist/rpm clipnest.spec
           rpm -qp --requires dist/*.rpm
+          rpm -qlp dist/*.rpm | grep -Fx /usr/share/gnome-shell/extensions/clipnest@clipnest.dev/lib/clipboard.js
 
       - uses: actions/upload-artifact@v4
         with:

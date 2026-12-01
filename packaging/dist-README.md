@@ -79,7 +79,7 @@ Two claims in that table are worth keeping apart, because only one of them can b
 checked here: the **floor** is measured from the artifact (`dpkg-deb -f`, above),
 and it is what the directory name is derived from. Whether the binary actually
 *runs* on a given release is verified on the machine that built the package and on
-the CI legs named in `RELEASING.md`; the table is the claim, the package is the
+the CI legs named in `docs/RELEASING.md`; the table is the claim, the package is the
 evidence, and where they have not both been checked it is said so.
 
 ---

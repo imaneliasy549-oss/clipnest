@@ -87,6 +87,7 @@ A line that begins with `refused` means the clipboard offered something the daem
 - `image-undecodable` — GTK could not decode the payload, so its size was unknown.
 - `capture-off` — `max_text_mb` or `max_image_mb` is `0`, which means "record none of this kind".
 - `empty` — a cancelled copy, or a payload that arrived with nothing in it.
+- `storage-error` — SQLite could not record the item. Check the related message in `journalctl --user -u clipnest`.
 
 The count is per daemon run, and the journal has one line the first time each kind happens:
 
